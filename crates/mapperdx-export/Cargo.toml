@@ -1,0 +1,19 @@
+[package]
+name = "mapperdx-export"
+description = "跨平台高性能 maimaiDX 谱面视频导出引擎（支持硬解/硬编与软解/软编自动探测及零落盘流式管道）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mapperdx-simai.workspace = true
+mapperdx-muri.workspace = true
+mapperdx-audio.workspace = true
+mapperdx-player.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+log.workspace = true
+crossbeam-channel.workspace = true
