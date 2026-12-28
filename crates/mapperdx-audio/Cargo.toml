@@ -1,0 +1,19 @@
+[package]
+name = "mapperdx-audio"
+description = "轻量级纯 Rust 音频解码、低延迟实时播放与打击音混音、FFT 频谱提取库"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mapperdx-simai.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+symphonia.workspace = true
+cpal.workspace = true
+rustfft.workspace = true

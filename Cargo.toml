@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/mapperdx-simai",
     "crates/mapperdx-muri",
+    "crates/mapperdx-audio",
 ]
 
 [workspace.package]
@@ -17,6 +18,11 @@ rust-version = "1.97"
 mapperdx-simai = { path = "crates/mapperdx-simai" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+log = "0.4"
+parking_lot = "0.12"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "pcm", "wav", "flac"] }
+cpal = "0.15"
+rustfft = "6"
 
 [profile.release]
 lto = "thin"
