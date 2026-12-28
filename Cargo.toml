@@ -4,6 +4,7 @@ members = [
     "crates/mapperdx-simai",
     "crates/mapperdx-muri",
     "crates/mapperdx-audio",
+    "crates/mapperdx-player",
 ]
 
 [workspace.package]
@@ -16,6 +17,7 @@ rust-version = "1.97"
 
 [workspace.dependencies]
 mapperdx-simai = { path = "crates/mapperdx-simai" }
+mapperdx-muri = { path = "crates/mapperdx-muri" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 log = "0.4"
@@ -23,6 +25,10 @@ parking_lot = "0.12"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "pcm", "wav", "flac"] }
 cpal = "0.15"
 rustfft = "6"
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan", "gles"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [profile.release]
 lto = "thin"

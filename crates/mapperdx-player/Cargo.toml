@@ -1,0 +1,20 @@
+[package]
+name = "mapperdx-player"
+description = "通用、轻量、极致性能的跨平台 maimaiDX 谱面播放器（wgpu 解析 SDF + CPU 软件回退，可嵌入任意前端或游戏）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mapperdx-simai.workspace = true
+mapperdx-muri.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+log.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+image.workspace = true
