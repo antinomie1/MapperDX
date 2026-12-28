@@ -13,7 +13,7 @@ use mapperdx_audio::{
 };
 use mapperdx_muri::MuriReport;
 use mapperdx_player::{
-    CpuChartRenderer, OffscreenGpuTarget, PlayerConfig, PreparedChart, evaluate_scene,
+    CpuChartRenderer, OffscreenGpuTarget, PlayerConfig, PreparedChart, SkinAtlas, evaluate_scene,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -281,11 +281,24 @@ fn run_single_encode_attempt(
         let mut gpu = match backend_pref {
             RenderBackendPreference::CpuOnly => None,
             RenderBackendPreference::AutoGpuThenCpu | RenderBackendPreference::GpuOnly => {
-                OffscreenGpuTarget::try_new(width, height)
+                OffscreenGpuTarget::try_new(
+                    width,
+                    height,
+                    player_cfg_t.skin_preset,
+                    player_cfg_t.custom_skin_dir.as_deref(),
+                )
             }
         };
         let used_gpu = gpu.is_some();
-        let cpu = CpuChartRenderer::new();
+        let cpu = if used_gpu {
+            None
+        } else {
+            let atlas = SkinAtlas::load(
+                player_cfg_t.skin_preset,
+                player_cfg_t.custom_skin_dir.as_deref(),
+            );
+            Some(CpuChartRenderer::new(atlas))
+        };
         let frame_bytes = (width * height * 4) as usize;
 
         for f in 0..total_frames {
@@ -297,8 +310,8 @@ fn run_single_encode_attempt(
             let mut rgba = Vec::with_capacity(frame_bytes);
             if let Some(target) = gpu.as_mut() {
                 target.render_to_rgba(&scene, &mut rgba);
-            } else {
-                cpu.render_to_rgba(width, height, &scene, &mut rgba);
+            } else if let Some(cpu_r) = cpu.as_ref() {
+                cpu_r.render_to_rgba(width, height, &scene, &mut rgba);
             }
             if tx.send(rgba).is_err() {
                 break;

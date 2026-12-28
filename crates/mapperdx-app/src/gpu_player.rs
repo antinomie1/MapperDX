@@ -1,9 +1,9 @@
-//! 桥接 `mapperdx-player::WgpuChartRenderer` 与 `nsh-gpu::GpuRenderer`，实现原生 60/120fps 实时预览。
+//! 桥接 `mapperdx-player::WgpuChartRenderer`（真实皮肤贴图图集）与 `nsh-gpu::GpuRenderer`。
 
 use std::sync::Arc;
 
 use mapperdx_muri::MuriReport;
-use mapperdx_player::{PlayerConfig, PreparedChart, WgpuChartRenderer, evaluate_scene};
+use mapperdx_player::{PlayerConfig, PreparedChart, SkinAtlas, WgpuChartRenderer, evaluate_scene};
 use nsh_gpu::{GpuContext, GpuFrame, GpuRenderer, GpuWaker};
 use parking_lot::Mutex;
 
@@ -25,7 +25,7 @@ impl PlayerRenderShared {
     }
 }
 
-/// 嵌入 `nsh_core::gpu_view().renderer(...)` 的实时 GPU 谱面渲染器。
+/// 嵌入 `nsh_core::gpu_view().renderer(...)` 的实时 GPU 真实贴图谱面渲染器。
 pub struct MapperDxGpuRenderer {
     shared: Arc<Mutex<PlayerRenderShared>>,
     renderer: Option<WgpuChartRenderer>,
@@ -50,15 +50,6 @@ impl GpuRenderer for MapperDxGpuRenderer {
     }
 
     fn render(&mut self, frame: &mut GpuFrame<'_>) {
-        let format = frame.format();
-        let need_rebuild = self
-            .renderer
-            .as_ref()
-            .is_none_or(|r| r.format() != format);
-        if need_rebuild {
-            self.renderer = Some(WgpuChartRenderer::new(frame.device(), format));
-        }
-
         let (prepared, cfg, muri, t) = {
             let st = self.shared.lock();
             let t = (st.clock_fn)();
@@ -69,6 +60,38 @@ impl GpuRenderer for MapperDxGpuRenderer {
                 t,
             )
         };
+
+        let format = frame.format();
+        let wanted_key = format!(
+            "{}:{}",
+            match cfg.skin_preset {
+                mapperdx_player::SkinPreset::Dx => "dx",
+                mapperdx_player::SkinPreset::Sd => "sd",
+            },
+            cfg.custom_skin_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
+
+        let need_rebuild = self
+            .renderer
+            .as_ref()
+            .is_none_or(|r| r.format() != format);
+        if need_rebuild {
+            let atlas = SkinAtlas::load(cfg.skin_preset, cfg.custom_skin_dir.as_deref());
+            self.renderer = Some(WgpuChartRenderer::new(
+                frame.device(),
+                frame.queue(),
+                format,
+                atlas,
+            ));
+        } else if let Some(r) = self.renderer.as_mut()
+            && r.skin_key() != wanted_key
+        {
+            let atlas = SkinAtlas::load(cfg.skin_preset, cfg.custom_skin_dir.as_deref());
+            r.set_atlas(frame.device(), frame.queue(), atlas);
+        }
 
         let scene = evaluate_scene(&prepared, t, &cfg, muri.as_deref(), None);
 

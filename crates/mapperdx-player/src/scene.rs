@@ -1,38 +1,33 @@
-//! 渲染后端无关的高速谱面帧求值引擎（微秒级每帧，供 GPU/CPU/游戏多场景直接复用）。
+//! 真实精灵图谱面帧求值引擎（输出 `SpriteDraw` 批次，彻底告别代码硬画假音符）。
 
 use std::collections::HashSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use mapperdx_muri::MuriReport;
 use mapperdx_simai::geometry::{
-    PadId, SampledPath, Vec2, button_angle_rad, button_pos, d_button_pos, pad_center, pad_radius,
-    sample_slide_track,
+    SampledPath, Vec2, button_angle_rad, button_pos, d_button_pos, de_angle_rad, pad_center,
+    pad_radius, sample_slide_track,
 };
 use mapperdx_simai::{
     AlphaDisplayEventKind, AlphaEffectKind, AlphaEffectMode, Chart, NoteKind, SubtitleStyle,
 };
 
 use crate::config::{JudgeLineStyle, PlayerConfig};
-use crate::skin::SkinPalette;
+use crate::skin::SpriteId;
 
 /// 外部游戏前端（如类 AstroDX 玩法模式）可注入的实时判定状态。
 #[derive(Debug, Clone, Default)]
 pub struct GameplayState {
-    /// 已被玩家击中并应隐藏的音符 ID 集合
     pub judged_notes: HashSet<usize>,
-    /// 实时连击覆盖（None 则自动按自动播放计算）
     pub live_combo: Option<u32>,
-    /// 实时达成率覆盖（None 则自动按自动播放计算）
     pub live_achievement: Option<f64>,
 }
 
-/// 预编译缓存后的谱面（预先采样全部 Slide 路径，避免渲染热路径重复分配）。
+/// 预编译缓存后的谱面（预先采样全部 Slide 路径，热路径微秒级求值）。
 #[derive(Debug, Clone)]
 pub struct PreparedChart {
     pub chart: Chart,
-    /// 与 `chart.notes[i].slides[j]` 对应的预采样弧长均匀轨迹
     pub slide_paths: Vec<Vec<Vec<SampledPath>>>,
-    /// 总可计分物量
     pub total_score_notes: u32,
 }
 
@@ -74,46 +69,35 @@ impl PreparedChart {
     }
 }
 
-/// 解析 SDF 图元类型编码（与 WGSL 着色器 & CPU 光栅器一一对应）。
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrimKind {
-    /// 空心/实心圆环（Tap 音符、判定圈、感应点）
-    Ring = 0,
-    /// Hold 胶囊长条（中心为中点，size.x = 宽，size.y = 长度，rotation = 方位角）
-    HoldBar = 1,
-    /// 五角星（星星头与引导星）
-    Star = 2,
-    /// Slide 轨迹箭头 `>`（rotation 指向切线方向）
-    Chevron = 3,
-    /// Touch 花瓣三角（四瓣聚合指示）
-    TouchPetal = 4,
-    /// 圆弧/扇环（Each 同步引导弧、TouchHold 扇形进度）
-    Arc = 5,
-    /// 命中爆发/烟花光圈
-    Burst = 6,
-    /// Alpha 噪域块 / 无理垫片高亮圆
-    PadFill = 7,
-    /// 实心圆角矩形/遮罩
-    Quad = 8,
+/// 单个纹理精灵绘制指令（归一化盘面坐标：圆心 `(0,0)`，判定圈半径 `1.0`，Y 向下）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpriteDraw {
+    pub sprite: SpriteId,
+    pub pos: [f32; 2],
+    /// 半宽、半高（归一化半径单位）
+    pub half_size: [f32; 2],
+    /// 顺时针旋转角（弧度）
+    pub rotation: f32,
+    /// 精灵内部子 UV 裁切 `[u_min, v_min, u_max, v_max]`（默认 `[0, 0, 1, 1]`，Hold 3-slice 切分使用）
+    pub uv_sub: [f32; 4],
+    /// 叠加染色与透明度
+    pub tint: [f32; 4],
+    /// 附加标志：bit0 = 圆形裁切（用于无理垫片/噪域），bit1 = 加法发光（EX 光晕）
+    pub flags: u32,
 }
 
-/// 单个渲染图元（归一化盘面坐标系：中心 `(0, 0)`，判定圈半径 `1.0`）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DrawPrimitive {
-    pub kind: PrimKind,
-    pub pos: [f32; 2],
-    /// 主尺寸（半径或半宽/半长）
-    pub size: [f32; 2],
-    /// 旋转角（弧度）
-    pub rotation: f32,
-    /// 辅助参数：Ring 为内径比，Arc 为起始角/扫掠角，TouchPetal 为收敛进度，Burst 为进度
-    pub param0: f32,
-    pub param1: f32,
-    /// 是否带 EX 发光外圈或中心圆点标志（bit0: 中心点, bit1: EX 光晕）
-    pub flags: u32,
-    pub color: [f32; 4],
-    pub accent: [f32; 4],
+impl SpriteDraw {
+    fn full(sprite: SpriteId, pos: [f32; 2], half_size: [f32; 2], rotation: f32, tint: [f32; 4]) -> Self {
+        Self {
+            sprite,
+            pos,
+            half_size,
+            rotation,
+            uv_sub: [0.0, 0.0, 1.0, 1.0],
+            tint,
+            flags: 0,
+        }
+    }
 }
 
 /// 当前帧活跃 Alpha 画面后处理滤镜状态。
@@ -182,7 +166,6 @@ impl Default for PostEffectState {
     }
 }
 
-/// 当前帧活跃的 Alpha 字幕条目。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveSubtitle {
     pub text: String,
@@ -194,7 +177,6 @@ pub struct ActiveSubtitle {
     pub origin_center: bool,
 }
 
-/// 中央 HUD 快照。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HudSnapshot {
     pub time_sec: f64,
@@ -206,19 +188,19 @@ pub struct HudSnapshot {
     pub current_hs: f64,
 }
 
-/// 单帧完整求值结果（渲染后端直接遍历绘制即可）。
+/// 单帧完整求值结果（纯纹理精灵批次 + Alpha 后处理状态 + 字幕 + HUD）。
 #[derive(Debug, Clone)]
 pub struct FrameScene {
     pub time_sec: f64,
     pub background_color: [f32; 4],
     pub background_dim: f32,
-    pub primitives: Vec<DrawPrimitive>,
+    pub sprites: Vec<SpriteDraw>,
     pub post_effects: PostEffectState,
     pub subtitles: Vec<ActiveSubtitle>,
     pub hud: HudSnapshot,
 }
 
-/// 核心求值入口：给定谱面、时间点、配置、可选无理报告与玩法状态，生成完整帧场景。
+/// 核心求值入口：按 MiaCode / MajdataViewAlpha 精确层序与贴图比例生成单帧精灵批次。
 pub fn evaluate_scene(
     prepared: &PreparedChart,
     time_sec: f64,
@@ -227,11 +209,10 @@ pub fn evaluate_scene(
     gameplay: Option<&GameplayState>,
 ) -> FrameScene {
     let chart = &prepared.chart;
-    let palette = SkinPalette::for_preset(cfg.skin_preset);
-    let mut primitives = Vec::with_capacity(256);
+    let mut sprites = Vec::with_capacity(256);
 
-    // 1. 解析 Alpha 显示控制状态（判定圈颜色/样式/扩张/亮度）
-    let mut judge_ring_color = palette.judge_ring;
+    // 1. 解析 Alpha 显示控制状态
+    let mut judge_ring_tint = [1.0_f32, 1.0, 1.0, 0.94];
     let mut judge_style = cfg.judge_line_style;
     let mut judge_expand_deg = 0.0_f32;
     let mut inner_brightness = 1.0_f32;
@@ -242,9 +223,7 @@ pub fn evaluate_scene(
                 break;
             }
             match &ev.kind {
-                AlphaDisplayEventKind::JudgeLineColor { color, .. } => {
-                    judge_ring_color = *color;
-                }
+                AlphaDisplayEventKind::JudgeLineColor { color, .. } => judge_ring_tint = *color,
                 AlphaDisplayEventKind::JudgeLineStyle { style_id, .. } => {
                     judge_style = match style_id {
                         0 => JudgeLineStyle::Hidden,
@@ -274,87 +253,51 @@ pub fn evaluate_scene(
         }
     }
 
-    // 2. 绘制内圈暗化底盘、判定圈与 8 个外键感应点
-    if inner_brightness < 0.99 {
-        primitives.push(DrawPrimitive {
-            kind: PrimKind::PadFill,
-            pos: [0.0, 0.0],
-            size: [1.0, 1.0],
-            rotation: 0.0,
-            param0: 0.0,
-            param1: 0.0,
-            flags: 0,
-            color: [0.0, 0.0, 0.0, (1.0 - inner_brightness).clamp(0.0, 0.95)],
-            accent: [0.0; 4],
-        });
-    }
+    // 2. 真实圆形盘面暗化底盘 + `outline.png` + 可选 `judge_area.png`
+    sprites.push(SpriteDraw {
+        sprite: SpriteId::WhitePixel,
+        pos: [0.0, 0.0],
+        half_size: [1.01, 1.01],
+        rotation: 0.0,
+        uv_sub: [0.0, 0.0, 1.0, 1.0],
+        tint: [
+            0.03,
+            0.035,
+            0.055,
+            (cfg.background_dim + (1.0 - inner_brightness) * 0.5).clamp(0.15, 0.96),
+        ],
+        flags: 1, // 圆形盘面遮罩
+    });
 
     if judge_style != JudgeLineStyle::Hidden {
-        // 判定圈主圆环
-        primitives.push(DrawPrimitive {
-            kind: PrimKind::Ring,
-            pos: [0.0, 0.0],
-            size: [1.0, 1.0],
-            rotation: 0.0,
-            param0: 0.985,
-            param1: 0.0,
-            flags: 0,
-            color: judge_ring_color,
-            accent: [1.0, 1.0, 1.0, 0.25],
-        });
-
-        // Alpha 判定线扩张外圈（旋转到 22.5° 接 D 区音符）
+        if cfg.show_touch_grid || judge_style == JudgeLineStyle::SensorArea {
+            sprites.push(SpriteDraw::full(
+                SpriteId::JudgeArea,
+                [0.0, 0.0],
+                [1.015, 1.015],
+                0.0,
+                [1.0, 1.0, 1.0, 0.42],
+            ));
+        }
+        sprites.push(SpriteDraw::full(
+            SpriteId::Outline,
+            [0.0, 0.0],
+            [1.015, 1.015],
+            0.0,
+            judge_ring_tint,
+        ));
         if judge_expand_deg.abs() > 0.1 {
-            primitives.push(DrawPrimitive {
-                kind: PrimKind::Ring,
-                pos: [0.0, 0.0],
-                size: [1.03, 1.03],
-                rotation: judge_expand_deg.to_radians(),
-                param0: 0.990,
-                param1: 0.0,
-                flags: 0,
-                color: [1.0, 1.0, 1.0, 0.80],
-                accent: [0.0; 4],
-            });
-        }
-
-        // 8 个标准外键传感器圆点
-        for lane in 1..=8 {
-            let p = button_pos(lane);
-            primitives.push(DrawPrimitive {
-                kind: PrimKind::PadFill,
-                pos: [p.x as f32, p.y as f32],
-                size: [0.026, 0.026],
-                rotation: 0.0,
-                param0: 0.0,
-                param1: 0.0,
-                flags: 0,
-                color: palette.sensor_dot,
-                accent: [0.0; 4],
-            });
+            sprites.push(SpriteDraw::full(
+                SpriteId::Outline,
+                [0.0, 0.0],
+                [1.045, 1.045],
+                judge_expand_deg.to_radians(),
+                [1.0, 1.0, 1.0, 0.65],
+            ));
         }
     }
 
-    // 可选 33 触控区辅助网格
-    if cfg.show_touch_grid || judge_style == JudgeLineStyle::SensorArea {
-        for pad in PadId::all() {
-            let c = pad_center(pad);
-            let r = pad_radius(pad) as f32 * 0.85;
-            primitives.push(DrawPrimitive {
-                kind: PrimKind::Ring,
-                pos: [c.x as f32, c.y as f32],
-                size: [r, r],
-                rotation: 0.0,
-                param0: 0.94,
-                param1: 0.0,
-                flags: 0,
-                color: [0.45, 0.72, 0.92, 0.18],
-                accent: [0.0; 4],
-            });
-        }
-    }
-
-    // 3. 可选无理触控区覆盖层
+    // 3. 可选无理垫片覆盖层
     if cfg.show_muri_overlay
         && let Some(report) = muri
     {
@@ -364,22 +307,20 @@ pub fn evaluate_scene(
             }
             if w.end_sec >= time_sec - 0.02 {
                 let c = pad_center(w.pad);
-                let r = pad_radius(w.pad) as f32 * 0.92;
+                let r = pad_radius(w.pad) as f32 * 0.88;
                 let col = if w.is_muri_conflict {
-                    palette.muri_pad_conflict
+                    [1.0, 0.16, 0.22, 0.55]
                 } else {
-                    palette.muri_pad_normal
+                    [0.20, 0.82, 0.95, 0.24]
                 };
-                primitives.push(DrawPrimitive {
-                    kind: PrimKind::PadFill,
+                sprites.push(SpriteDraw {
+                    sprite: SpriteId::WhitePixel,
                     pos: [c.x as f32, c.y as f32],
-                    size: [r, r],
+                    half_size: [r, r],
                     rotation: 0.0,
-                    param0: 0.0,
-                    param1: 0.0,
-                    flags: 0,
-                    color: col,
-                    accent: [1.0, 1.0, 1.0, 0.4],
+                    uv_sub: [0.0, 0.0, 1.0, 1.0],
+                    tint: col,
+                    flags: 1,
                 });
             }
         }
@@ -390,75 +331,20 @@ pub fn evaluate_scene(
     let note_scale = cfg.note_scale.clamp(0.6, 1.5);
     let ring_r_spawn = 0.255_f64;
 
-    // 4. Each 同步引导弧（同一时间槽内 >=2 个外圈音符，随最大飞行半径同步扩张）
-    if cfg.show_guide_arcs {
-        for tp in &chart.timing_points {
-            let hs = tp.hs.abs().max(0.05);
-            let approach = base_ring_approach / hs;
-            let dt = tp.time_sec - time_sec;
-            if dt < 0.0 || dt > approach * 1.1 {
-                continue;
-            }
-            let ring_lanes: Vec<u8> = tp
-                .note_indices
-                .iter()
-                .filter_map(|&ni| {
-                    let n = &chart.notes[ni];
-                    if matches!(n.kind, NoteKind::Tap | NoteKind::Hold | NoteKind::Slide)
-                        && !n.is_slide_no_head
-                        && (1..=8).contains(&n.lane)
-                    {
-                        Some(n.lane)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if ring_lanes.len() >= 2 {
-                let progress = (1.0 - dt / approach).clamp(0.0, 1.0);
-                let rad = (ring_r_spawn + (1.0 - ring_r_spawn) * progress) as f32;
-                let a0 = button_angle_rad(ring_lanes[0]) as f32;
-                let a1 = button_angle_rad(*ring_lanes.last().unwrap()) as f32;
-                let mut sweep = (a1 - a0).rem_euclid(TAU as f32);
-                if sweep > PI as f32 {
-                    sweep -= TAU as f32;
-                }
-                let start_ang = if sweep >= 0.0 { a0 } else { a0 + sweep };
-                primitives.push(DrawPrimitive {
-                    kind: PrimKind::Arc,
-                    pos: [0.0, 0.0],
-                    size: [rad, rad],
-                    rotation: 0.0,
-                    param0: start_ang,
-                    param1: sweep.abs(),
-                    flags: 0,
-                    color: [
-                        palette.guide_arc[0],
-                        palette.guide_arc[1],
-                        palette.guide_arc[2],
-                        palette.guide_arc[3] * progress as f32,
-                    ],
-                    accent: [0.0; 4],
-                });
-            }
-        }
-    }
-
-    // 5. 收集各层级音符（严格保持 maimaiDX 视觉层序：Slide 轨迹 -> Touch -> Hold -> Tap -> Star -> Burst）
-    let mut slide_tracks_prims = Vec::new();
-    let mut touch_prims = Vec::new();
-    let mut hold_prims = Vec::new();
-    let mut tap_prims = Vec::new();
-    let mut star_prims = Vec::new();
-    let mut burst_prims = Vec::new();
-    let mut noise_prims = Vec::new();
+    // 4. 分层收集真实精灵批次（严格匹配街机与 MajdataViewAlpha 视觉层序）
+    let mut noise_layer = Vec::new();
+    let mut slide_layer = Vec::new();
+    let mut touch_layer = Vec::new();
+    let mut hold_layer = Vec::new();
+    let mut tap_layer = Vec::new();
+    let mut star_layer = Vec::new();
+    let mut judge_layer = Vec::new();
 
     let mut auto_combo = 0u32;
 
     for (ni, note) in chart.notes.iter().enumerate() {
         let is_judged = gameplay.is_some_and(|g| g.judged_notes.contains(&note.id));
 
-        // 自动播放连击累计
         if note.counts_for_score() {
             match note.kind {
                 NoteKind::Slide => {
@@ -489,7 +375,9 @@ pub fn evaluate_scene(
         let ring_approach = base_ring_approach / eff_hs;
         let touch_approach = base_touch_approach / eff_hs;
         let alpha_mul = note.alpha_visual.alpha;
-        let scale_mul = note_scale * 0.5 * (note.alpha_visual.scale[0] + note.alpha_visual.scale[1]);
+        let scale_mul =
+            note_scale * 0.5 * (note.alpha_visual.scale[0] + note.alpha_visual.scale[1]);
+        let tint_rgb = note.alpha_visual.color.unwrap_or([1.0, 1.0, 1.0, 1.0]);
 
         match note.kind {
             NoteKind::NoiseZone => {
@@ -499,33 +387,31 @@ pub fn evaluate_scene(
                 let Some(pad) = note.touch_pad else { continue };
                 let warn_start = note.time_sec - touch_approach;
                 let active_end = note.time_sec + note.hold_sec.max(0.10);
-                if time_sec < warn_start || time_sec > active_end + 0.15 {
+                if time_sec < warn_start || time_sec > active_end + 0.12 {
                     continue;
                 }
                 let c = pad_center(pad);
                 let r = pad_radius(pad) as f32 * scale_mul;
-                let base_col = note.alpha_visual.color.unwrap_or(if time_sec < note.time_sec {
-                    palette.noise_warn
-                } else {
-                    palette.noise_active
-                });
+                let is_active = time_sec >= note.time_sec;
                 let pulse = 0.78 + 0.22 * ((time_sec * 18.0).sin() as f32);
-                noise_prims.push(DrawPrimitive {
-                    kind: PrimKind::PadFill,
+                let col = note.alpha_visual.color.unwrap_or(if is_active {
+                    [1.0, 0.14, 0.24, 0.72]
+                } else {
+                    [0.95, 0.28, 0.22, 0.30]
+                });
+                noise_layer.push(SpriteDraw {
+                    sprite: SpriteId::WhitePixel,
                     pos: [c.x as f32, c.y as f32],
-                    size: [r, r],
+                    half_size: [r, r],
                     rotation: 0.0,
-                    param0: if time_sec >= note.time_sec { 1.0 } else { 0.0 },
-                    param1: (time_sec * 12.0).fract() as f32,
-                    flags: 4, // 标记为噪域 glitch 块
-                    color: [base_col[0], base_col[1], base_col[2], base_col[3] * pulse * alpha_mul],
-                    accent: [1.0, 0.85, 0.85, 0.85],
+                    uv_sub: [0.0, 0.0, 1.0, 1.0],
+                    tint: [col[0], col[1], col[2], col[3] * pulse * alpha_mul],
+                    flags: 1,
                 });
             }
 
             NoteKind::Tap => {
                 let dt = note.time_sec - time_sec;
-                // 命中光效
                 if (-0.22..=0.0).contains(&dt) {
                     let p = if note.is_d_lane {
                         d_button_pos(note.lane)
@@ -533,66 +419,104 @@ pub fn evaluate_scene(
                         button_pos(note.lane)
                     };
                     let prog = (-dt / 0.22) as f32;
-                    let col = if note.is_break {
-                        palette.tap_break
-                    } else if note.is_each {
-                        palette.tap_each
+                    let judge_p = p.scale(0.76);
+                    let ang = p.angle() as f32 + FRAC_PI_2 as f32;
+                    let spr = if note.is_break {
+                        SpriteId::JudgeBreak
                     } else {
-                        palette.tap_normal
+                        SpriteId::JudgePerfect
                     };
-                    burst_prims.push(make_burst(p, 0.16 * scale_mul, prog, col));
+                    judge_layer.push(SpriteDraw::full(
+                        spr,
+                        [judge_p.x as f32, judge_p.y as f32],
+                        [0.18 * scale_mul, 0.066 * scale_mul],
+                        ang,
+                        [1.0, 1.0, 1.0, (1.0 - prog) * 0.92],
+                    ));
                 }
-                if is_judged || dt < -0.02 || dt > ring_approach * 1.15 {
+                if is_judged || dt < -0.02 || dt > ring_approach * 1.12 {
                     continue;
                 }
-                let raw_t = (1.0 - dt / ring_approach).clamp(0.0, 1.08);
-                let appear = (raw_t / 0.22).clamp(0.0, 1.0);
-                let spawn_r = note.alpha_visual.spawn_radius.map(|r| r / 4.8).unwrap_or(ring_r_spawn);
-                let dest_r = note.alpha_visual.destroy_radius.map(|r| r / 4.8).unwrap_or(1.0);
+                let raw_t = (1.0 - dt / ring_approach).clamp(0.0, 1.05);
+                let appear = (raw_t / 0.20).clamp(0.0, 1.0) as f32;
+                let spawn_r = note
+                    .alpha_visual
+                    .spawn_radius
+                    .map(|r| r / 4.8)
+                    .unwrap_or(ring_r_spawn);
+                let dest_r = note
+                    .alpha_visual
+                    .destroy_radius
+                    .map(|r| r / 4.8)
+                    .unwrap_or(1.0);
                 let rad = spawn_r + (dest_r - spawn_r) * raw_t;
                 let ang = if note.is_d_lane {
-                    mapperdx_simai::geometry::de_angle_rad(note.lane)
+                    de_angle_rad(note.lane)
                 } else {
                     button_angle_rad(note.lane)
                 };
                 let pos = Vec2::from_polar(rad, ang);
-                let base_r = 0.095 * scale_mul * (0.45 + 0.55 * appear as f32);
-                let col = note.alpha_visual.color.unwrap_or(if note.is_mine {
-                    palette.mine_color
-                } else if note.is_break {
-                    palette.tap_break
-                } else if note.is_each {
-                    palette.tap_each
-                } else if note.is_force_star {
-                    palette.star_normal
-                } else {
-                    palette.tap_normal
-                });
-                let col = [col[0], col[1], col[2], col[3] * appear as f32 * alpha_mul];
-                let flags = 1 | if note.is_ex { 2 } else { 0 };
-                let prim = DrawPrimitive {
-                    kind: if note.is_force_star {
-                        PrimKind::Star
-                    } else {
-                        PrimKind::Ring
-                    },
-                    pos: [pos.x as f32, pos.y as f32],
-                    size: [base_r, base_r],
-                    rotation: if note.is_force_star {
-                        (time_sec * 4.2) as f32
-                    } else {
-                        ang as f32 + note.alpha_visual.angle_deg.to_radians()
-                    },
-                    param0: 0.54,
-                    param1: 0.0,
-                    flags,
-                    color: col,
-                    accent: palette.tap_ex_halo,
-                };
+                let half_r = 0.128 * scale_mul * (0.42 + 0.58 * appear);
+                let tint = [tint_rgb[0], tint_rgb[1], tint_rgb[2], appear * alpha_mul];
+
                 if note.is_force_star {
-                    star_prims.push(prim);
+                    let spr = if note.is_mine {
+                        SpriteId::StarMine
+                    } else if note.is_break {
+                        SpriteId::StarBreak
+                    } else if note.is_each {
+                        SpriteId::StarEach
+                    } else {
+                        SpriteId::Star
+                    };
+                    let rot = (time_sec * 4.2) as f32;
+                    if note.is_ex {
+                        let mut ex = SpriteDraw::full(
+                            SpriteId::StarEx,
+                            [pos.x as f32, pos.y as f32],
+                            [half_r * 1.08, half_r * 1.08],
+                            rot,
+                            [1.0, 1.0, 1.0, appear * alpha_mul],
+                        );
+                        ex.flags = 2;
+                        star_layer.push(ex);
+                    }
+                    star_layer.push(SpriteDraw::full(
+                        spr,
+                        [pos.x as f32, pos.y as f32],
+                        [half_r, half_r],
+                        rot,
+                        tint,
+                    ));
                 } else {
-                    tap_prims.push(prim);
+                    let spr = if note.is_mine {
+                        SpriteId::TapMine
+                    } else if note.is_break {
+                        SpriteId::TapBreak
+                    } else if note.is_each {
+                        SpriteId::TapEach
+                    } else {
+                        SpriteId::Tap
+                    };
+                    let rot = (ang + FRAC_PI_2) as f32 + note.alpha_visual.angle_deg.to_radians();
+                    if note.is_ex {
+                        let mut ex = SpriteDraw::full(
+                            SpriteId::TapEx,
+                            [pos.x as f32, pos.y as f32],
+                            [half_r * 1.08, half_r * 1.08],
+                            rot,
+                            [1.0, 1.0, 1.0, appear * alpha_mul],
+                        );
+                        ex.flags = 2;
+                        tap_layer.push(ex);
+                    }
+                    tap_layer.push(SpriteDraw::full(
+                        spr,
+                        [pos.x as f32, pos.y as f32],
+                        [half_r, half_r],
+                        rot,
+                        tint,
+                    ));
                 }
             }
 
@@ -600,51 +524,63 @@ pub fn evaluate_scene(
                 let end_t = note.time_sec + note.hold_sec;
                 let dt_head = note.time_sec - time_sec;
                 let dt_tail = end_t - time_sec;
-                if dt_tail < -0.18 || dt_head > ring_approach * 1.15 {
+                if dt_tail < -0.18 || dt_head > ring_approach * 1.12 {
                     continue;
                 }
                 let ang = if note.is_d_lane {
-                    mapperdx_simai::geometry::de_angle_rad(note.lane)
+                    de_angle_rad(note.lane)
                 } else {
                     button_angle_rad(note.lane)
                 };
                 if dt_tail <= 0.0 {
-                    let p = Vec2::from_polar(1.0, ang);
-                    let prog = (-dt_tail / 0.18).clamp(0.0, 1.0) as f32;
-                    burst_prims.push(make_burst(p, 0.17 * scale_mul, prog, palette.hold_normal));
                     continue;
                 }
                 let head_prog = (1.0 - dt_head / ring_approach).clamp(0.0, 1.0);
                 let tail_prog = (1.0 - dt_tail / ring_approach).clamp(0.0, 1.0);
                 let head_r = ring_r_spawn + (1.0 - ring_r_spawn) * head_prog;
                 let tail_r = ring_r_spawn + (1.0 - ring_r_spawn) * tail_prog;
-                let mid_r = 0.5 * (head_r + tail_r);
-                let half_len = (0.5 * (head_r - tail_r)).max(0.035) as f32;
-                let mid_pos = Vec2::from_polar(mid_r, ang);
-                let appear = (head_prog / 0.22).clamp(0.0, 1.0) as f32;
+                let appear = (head_prog / 0.20).clamp(0.0, 1.0) as f32;
+                let holding = dt_head <= 0.0;
 
-                let col = note.alpha_visual.color.unwrap_or(if note.is_mine {
-                    palette.mine_color
+                let spr = if note.is_mine {
+                    SpriteId::HoldMine
                 } else if note.is_break {
-                    palette.hold_break
+                    if holding {
+                        SpriteId::HoldBreakOn
+                    } else {
+                        SpriteId::HoldBreak
+                    }
                 } else if note.is_each {
-                    palette.hold_each
+                    if holding {
+                        SpriteId::HoldEachOn
+                    } else {
+                        SpriteId::HoldEach
+                    }
+                } else if holding {
+                    SpriteId::HoldOn
                 } else {
-                    palette.hold_normal
-                });
-                let col = [col[0], col[1], col[2], col[3] * appear * alpha_mul];
-                let flags = if note.is_ex { 2 } else { 0 };
-                hold_prims.push(DrawPrimitive {
-                    kind: PrimKind::HoldBar,
-                    pos: [mid_pos.x as f32, mid_pos.y as f32],
-                    size: [0.072 * scale_mul, half_len],
-                    rotation: (ang + FRAC_PI_2) as f32,
-                    param0: if dt_head <= 0.0 { 1.0 } else { 0.0 },
-                    param1: 0.0,
-                    flags,
-                    color: col,
-                    accent: palette.tap_ex_halo,
-                });
+                    SpriteId::Hold
+                };
+
+                let half_w = 0.125 * scale_mul * (0.45 + 0.55 * appear);
+                let rot = (ang + FRAC_PI_2) as f32;
+                let tint = [tint_rgb[0], tint_rgb[1], tint_rgb[2], appear * alpha_mul];
+
+                // 真实 3-slice Hold 拼接：头帽 + 拉伸中段 + 尾帽（零拉伸变形！）
+                push_hold_3slice(&mut hold_layer, spr, ang, head_r, tail_r, half_w, rot, tint, 0);
+                if note.is_ex {
+                    push_hold_3slice(
+                        &mut hold_layer,
+                        SpriteId::HoldEx,
+                        ang,
+                        head_r,
+                        tail_r,
+                        half_w * 1.04,
+                        rot,
+                        [1.0, 1.0, 1.0, appear * alpha_mul],
+                        2,
+                    );
+                }
             }
 
             NoteKind::Touch | NoteKind::TouchHold => {
@@ -654,112 +590,176 @@ pub fn evaluate_scene(
                 let end_t = note.end_time_sec();
                 let dt_tail = end_t - time_sec;
 
-                if dt_tail < -0.28 || dt_head > touch_approach {
+                if dt_tail < -0.22 || dt_head > touch_approach {
                     continue;
                 }
                 if dt_tail <= 0.0 {
-                    let dur = if note.is_hanabi { 0.28 } else { 0.18 };
-                    let prog = (-dt_tail / dur).clamp(0.0, 1.0) as f32;
-                    let radius = if note.is_hanabi { 0.36 } else { 0.18 } * scale_mul;
-                    let col = if note.is_hanabi {
-                        [1.0, 0.72, 0.96, 0.95]
-                    } else {
-                        palette.touch_normal
-                    };
-                    burst_prims.push(make_burst(center, radius, prog, col));
+                    let prog = (-dt_tail / 0.22).clamp(0.0, 1.0) as f32;
+                    let sz = (if note.is_hanabi { 0.34 } else { 0.19 }) * scale_mul * (0.7 + 0.5 * prog);
+                    judge_layer.push(SpriteDraw::full(
+                        SpriteId::JudgePerfect,
+                        [center.x as f32, center.y as f32],
+                        [sz, sz * 0.37],
+                        0.0,
+                        [1.0, 1.0, 1.0, (1.0 - prog) * 0.90],
+                    ));
                     continue;
                 }
 
                 let approach_prog = (1.0 - dt_head / touch_approach).clamp(0.0, 1.0) as f32;
-                let base_r = 0.115 * scale_mul;
-                let col = note.alpha_visual.color.unwrap_or(if note.is_mine {
-                    palette.mine_color
-                } else if note.is_break {
-                    palette.touch_break
+                let fade = (approach_prog / 0.25).clamp(0.0, 1.0);
+                let tint = [tint_rgb[0], tint_rgb[1], tint_rgb[2], fade * alpha_mul];
+
+                // 中心定位点
+                let pt_spr = if note.is_break {
+                    SpriteId::TouchBreakPoint
                 } else if note.is_each {
-                    palette.touch_each
+                    SpriteId::TouchPointEach
                 } else {
-                    palette.touch_normal
-                });
-                let col = [col[0], col[1], col[2], col[3] * approach_prog.sqrt() * alpha_mul];
+                    SpriteId::TouchPoint
+                };
+                touch_layer.push(SpriteDraw::full(
+                    pt_spr,
+                    [center.x as f32, center.y as f32],
+                    [0.032 * scale_mul, 0.032 * scale_mul],
+                    0.0,
+                    tint,
+                ));
 
-                // 四瓣聚合 Touch 指示
-                touch_prims.push(DrawPrimitive {
-                    kind: PrimKind::TouchPetal,
-                    pos: [center.x as f32, center.y as f32],
-                    size: [base_r, base_r],
-                    rotation: note.alpha_visual.angle_deg.to_radians(),
-                    param0: approach_prog,
-                    param1: if note.kind == NoteKind::TouchHold { 1.0 } else { 0.0 },
-                    flags: if note.is_hanabi { 8 } else { 0 },
-                    color: col,
-                    accent: [1.0, 1.0, 1.0, 0.9],
-                });
+                // 4 片真实花瓣沿 4 个正交方向向中心收敛（touch.png / touchhold_0..3.png 尖端朝上）
+                let petal_dist = (0.195 * (1.0 - approach_prog) + 0.068) * scale_mul;
+                let petal_w = 0.095 * scale_mul;
+                let petal_h = 0.070 * scale_mul;
 
-                // TouchHold 四色环形进度条
-                if note.kind == NoteKind::TouchHold && dt_head <= 0.0 && note.hold_sec > 1e-4 {
-                    let hold_prog = ((time_sec - note.time_sec) / note.hold_sec).clamp(0.0, 1.0) as f32;
-                    for q in 0..4 {
-                        let q_start = -FRAC_PI_2 as f32 + (q as f32) * (FRAC_PI_2 as f32);
-                        let q_fill = ((hold_prog * 4.0) - q as f32).clamp(0.0, 1.0);
-                        if q_fill > 0.001 {
-                            touch_prims.push(DrawPrimitive {
-                                kind: PrimKind::Arc,
-                                pos: [center.x as f32, center.y as f32],
-                                size: [base_r * 1.15, base_r * 1.15],
-                                rotation: 0.0,
-                                param0: q_start,
-                                param1: (FRAC_PI_2 as f32) * q_fill,
-                                flags: 0,
-                                color: palette.touch_hold_quads[q],
-                                accent: [0.0; 4],
-                            });
+                for k in 0..4u8 {
+                    let dir_ang = (k as f64) * FRAC_PI_2;
+                    let offset = Vec2::from_polar(petal_dist as f64, dir_ang);
+                    let pos = center.add(offset);
+                    // 原始贴图尖端朝 -Y（上），顺时针旋转 dir_ang - PI/2 使尖端严格指向圆心
+                    let rot = (dir_ang - FRAC_PI_2) as f32;
+                    let spr = if note.kind == NoteKind::TouchHold {
+                        if note.is_mine {
+                            SpriteId::TouchHoldMine(k)
+                        } else if note.is_break {
+                            SpriteId::TouchHoldBreak(k)
+                        } else {
+                            SpriteId::TouchHold(k)
                         }
-                    }
+                    } else if note.is_mine {
+                        SpriteId::TouchMine
+                    } else if note.is_break {
+                        SpriteId::TouchBreak
+                    } else if note.is_each {
+                        SpriteId::TouchEach
+                    } else {
+                        SpriteId::Touch
+                    };
+                    touch_layer.push(SpriteDraw::full(
+                        spr,
+                        [pos.x as f32, pos.y as f32],
+                        [petal_w, petal_h],
+                        rot,
+                        tint,
+                    ));
+                }
+
+                // TouchHold 外框环
+                if note.kind == NoteKind::TouchHold {
+                    let b_spr = if note.is_mine {
+                        SpriteId::TouchHoldBorderMine
+                    } else if note.is_break {
+                        SpriteId::TouchHoldBreakBorder
+                    } else {
+                        SpriteId::TouchHoldBorder
+                    };
+                    let b_sz = 0.165 * scale_mul;
+                    touch_layer.push(SpriteDraw::full(
+                        b_spr,
+                        [center.x as f32, center.y as f32],
+                        [b_sz, b_sz],
+                        if dt_head <= 0.0 {
+                            ((time_sec - note.time_sec) * 3.0) as f32
+                        } else {
+                            0.0
+                        },
+                        tint,
+                    ));
+                } else if note.is_hanabi {
+                    let b_spr = if note.is_break {
+                        SpriteId::TouchBreakBorder2
+                    } else if note.is_each {
+                        SpriteId::TouchBorder2Each
+                    } else {
+                        SpriteId::TouchBorder2
+                    };
+                    let b_sz = (0.145 + 0.05 * (1.0 - approach_prog)) * scale_mul;
+                    touch_layer.push(SpriteDraw::full(
+                        b_spr,
+                        [center.x as f32, center.y as f32],
+                        [b_sz, b_sz],
+                        0.0,
+                        [tint[0], tint[1], tint[2], tint[3] * 0.78],
+                    ));
                 }
             }
 
             NoteKind::Slide => {
-                // 5A. 星星头（若非无头）
+                // 4A. 星星头（真实 star.png / star_double.png / star_each / star_break + star_ex）
                 let dt_head = note.time_sec - time_sec;
-                if !note.is_slide_no_head && !is_judged && dt_head >= -0.02 && dt_head <= ring_approach * 1.15 {
-                    let raw_t = (1.0 - dt_head / ring_approach).clamp(0.0, 1.05);
-                    let appear = (raw_t / 0.22).clamp(0.0, 1.0) as f32;
+                let is_double = note.slides.len() >= 2;
+                if !note.is_slide_no_head
+                    && !is_judged
+                    && dt_head >= -0.02
+                    && dt_head <= ring_approach * 1.12
+                {
+                    let raw_t = (1.0 - dt_head / ring_approach).clamp(0.0, 1.04);
+                    let appear = (raw_t / 0.20).clamp(0.0, 1.0) as f32;
                     let rad = ring_r_spawn + (1.0 - ring_r_spawn) * raw_t;
                     let ang = if note.is_d_lane {
-                        mapperdx_simai::geometry::de_angle_rad(note.lane)
+                        de_angle_rad(note.lane)
                     } else {
                         button_angle_rad(note.lane)
                     };
                     let pos = Vec2::from_polar(rad, ang);
-                    let col = note.alpha_visual.color.unwrap_or(if note.is_break {
-                        palette.star_break
-                    } else if note.is_each {
-                        palette.star_each
+                    let half_r = 0.138 * scale_mul * (0.42 + 0.58 * appear);
+                    let spin = if note.is_fake_rotate {
+                        8.5
                     } else {
-                        palette.star_normal
-                    });
-                    let base_r = 0.115 * scale_mul * (0.45 + 0.55 * appear);
-                    let rot = if note.is_fake_rotate {
-                        (time_sec * 8.0) as f32
-                    } else {
-                        let spin = note.slides.first().map(|s| 1.0 / s.duration_sec.max(0.25)).unwrap_or(2.0);
-                        (time_sec * spin * 2.5) as f32
+                        note.slides
+                            .first()
+                            .map(|s| (TAU / s.duration_sec.max(0.30)).min(10.0))
+                            .unwrap_or(3.0)
                     };
-                    star_prims.push(DrawPrimitive {
-                        kind: PrimKind::Star,
-                        pos: [pos.x as f32, pos.y as f32],
-                        size: [base_r, base_r],
-                        rotation: rot,
-                        param0: 0.48,
-                        param1: if note.slides.len() >= 2 { 1.0 } else { 0.0 },
-                        flags: if note.is_ex { 2 } else { 0 },
-                        color: [col[0], col[1], col[2], col[3] * appear * alpha_mul],
-                        accent: palette.tap_ex_halo,
-                    });
+                    let rot = (time_sec * spin) as f32;
+                    let spr = select_star_sprite(note.is_mine, note.is_break, note.is_each, is_double);
+                    let tint = [tint_rgb[0], tint_rgb[1], tint_rgb[2], appear * alpha_mul];
+
+                    if note.is_ex {
+                        let ex_spr = if is_double {
+                            SpriteId::StarExDouble
+                        } else {
+                            SpriteId::StarEx
+                        };
+                        let mut ex = SpriteDraw::full(
+                            ex_spr,
+                            [pos.x as f32, pos.y as f32],
+                            [half_r * 1.08, half_r * 1.08],
+                            rot,
+                            [1.0, 1.0, 1.0, appear * alpha_mul],
+                        );
+                        ex.flags = 2;
+                        star_layer.push(ex);
+                    }
+                    star_layer.push(SpriteDraw::full(
+                        spr,
+                        [pos.x as f32, pos.y as f32],
+                        [half_r, half_r],
+                        rot,
+                        tint,
+                    ));
                 }
 
-                // 5B. 各条 Slide 轨迹箭头与沿轨运动的引导星
+                // 4B. 真实 Slide 箭头贴图与 Wifi 11 级扇形贴图 + 沿轨运动引导星
                 let tracks_paths = &prepared.slide_paths[ni];
                 for (ti, track) in note.slides.iter().enumerate() {
                     let t_start = track.start_time(note.time_sec);
@@ -769,19 +769,10 @@ pub fn evaluate_scene(
                     } else {
                         note.time_sec - ring_approach * 0.85
                     };
-                    if time_sec < track_appear_t || time_sec > t_end + 0.18 {
+                    if time_sec < track_appear_t || time_sec > t_end + 0.16 {
                         continue;
                     }
-
-                    // 轨迹到达终点时的收尾光效
                     if time_sec >= t_end {
-                        if let Some(paths) = tracks_paths.get(ti) {
-                            let prog = ((time_sec - t_end) / 0.18).clamp(0.0, 1.0) as f32;
-                            for path in paths {
-                                let (end_p, _) = path.sample(1.0);
-                                burst_prims.push(make_burst(end_p, 0.15 * scale_mul, prog, palette.slide_normal));
-                            }
-                        }
                         continue;
                     }
 
@@ -794,70 +785,95 @@ pub fn evaluate_scene(
                         1.0
                     };
 
-                    let track_col = note.alpha_visual.color.unwrap_or(
-                        if track.is_mine || note.is_mine {
-                            palette.mine_color
+                    let track_tint = [tint_rgb[0], tint_rgb[1], tint_rgb[2], fade_in * alpha_mul * 0.94];
+                    let Some(paths) = tracks_paths.get(ti) else {
+                        continue;
+                    };
+
+                    if track.is_wifi() {
+                        // 使用真实 wifi_0.png .. wifi_10.png 扇形分段贴图
+                        let center_path = &paths[0];
+                        let (p0, _) = center_path.sample(0.0);
+                        let (p1, _) = center_path.sample(1.0);
+                        let axis = p1.sub(p0);
+                        let dir_ang = axis.angle();
+                        // wifi_*.png 扇形窄端朝上(-Y)，向终点展开 -> 旋转 dir_ang - PI/2
+                        let rot = (dir_ang - FRAC_PI_2) as f32;
+                        for k in 0..=10u8 {
+                            let u = (k as f64 + 0.9) / 12.6;
+                            if u < slide_prog {
+                                continue;
+                            }
+                            let pos = p0.lerp(p1, u);
+                            let spr = if track.is_mine || note.is_mine {
+                                SpriteId::WifiMine(k)
+                            } else if track.is_break {
+                                SpriteId::WifiBreak(k)
+                            } else if note.is_each || is_double {
+                                SpriteId::WifiEach(k)
+                            } else {
+                                SpriteId::Wifi(k)
+                            };
+                            // 比例严格贴合判定圈内扇形展开
+                            let w_norm = (0.090 + (k as f32) * 0.043) * scale_mul;
+                            let h_norm = (0.056 + (k as f32) * 0.020) * scale_mul;
+                            slide_layer.push(SpriteDraw::full(
+                                spr,
+                                [pos.x as f32, pos.y as f32],
+                                [w_norm, h_norm],
+                                rot,
+                                track_tint,
+                            ));
+                        }
+                    } else {
+                        let arrow_spr = if track.is_mine || note.is_mine {
+                            SpriteId::SlideMine
                         } else if track.is_break {
-                            palette.slide_break
-                        } else if note.is_each || note.slides.len() >= 2 {
-                            palette.slide_each
+                            SpriteId::SlideBreak
+                        } else if note.is_each || is_double {
+                            SpriteId::SlideEach
                         } else {
-                            palette.slide_normal
-                        },
-                    );
-                    let track_col = [track_col[0], track_col[1], track_col[2], track_col[3] * fade_in * alpha_mul];
+                            SpriteId::Slide
+                        };
+                        let path = &paths[0];
+                        let spacing = 0.125_f64;
+                        let count = ((path.total_len / spacing).ceil() as usize).clamp(4, 38);
+                        for k in 1..count {
+                            let u = k as f64 / count as f64;
+                            if u < slide_prog {
+                                continue;
+                            }
+                            let (pos, dir) = path.sample(u);
+                            // slide.png 原始箭头朝左(-X)，旋转 dir.angle() + PI 指向行进方向
+                            slide_layer.push(SpriteDraw::full(
+                                arrow_spr,
+                                [pos.x as f32, pos.y as f32],
+                                [0.064 * scale_mul, 0.086 * scale_mul],
+                                (dir.angle() + PI) as f32,
+                                track_tint,
+                            ));
+                        }
+                    }
 
-                    if let Some(paths) = tracks_paths.get(ti) {
+                    // 沿轨运动引导星（Wifi 三星齐发）
+                    if time_sec >= note.time_sec {
+                        let grow = if time_sec < t_start && track.wait_sec > 1e-4 {
+                            0.45 + 0.55 * ((time_sec - note.time_sec) / track.wait_sec).clamp(0.0, 1.0) as f32
+                        } else {
+                            1.0
+                        };
+                        let star_spr =
+                            select_star_sprite(track.is_mine || note.is_mine, track.is_break, note.is_each || is_double, false);
+                        let half_r = 0.132 * scale_mul * grow;
                         for path in paths {
-                            // 沿路径均匀铺设箭头（已划过部分自动消隐）
-                            let spacing = 0.115_f64;
-                            let count = ((path.total_len / spacing).ceil() as usize).clamp(4, 40);
-                            for k in 1..count {
-                                let u = k as f64 / count as f64;
-                                if u < slide_prog {
-                                    continue;
-                                }
-                                let (pos, dir) = path.sample(u);
-                                slide_tracks_prims.push(DrawPrimitive {
-                                    kind: PrimKind::Chevron,
-                                    pos: [pos.x as f32, pos.y as f32],
-                                    size: [0.068 * scale_mul, 0.068 * scale_mul],
-                                    rotation: dir.angle() as f32,
-                                    param0: 0.0,
-                                    param1: 0.0,
-                                    flags: 0,
-                                    color: track_col,
-                                    accent: [1.0, 1.0, 1.0, 0.6],
-                                });
-                            }
-
-                            // 引导星：等待阶段在起点由小变大，启动后沿轨迹匀速滑动
-                            if time_sec >= note.time_sec {
-                                let (star_p, _) = path.sample(slide_prog);
-                                let grow = if time_sec < t_start && track.wait_sec > 1e-4 {
-                                    0.45 + 0.55 * ((time_sec - note.time_sec) / track.wait_sec).clamp(0.0, 1.0) as f32
-                                } else {
-                                    1.0
-                                };
-                                let star_col = if track.is_break {
-                                    palette.star_break
-                                } else if note.is_each || note.slides.len() >= 2 {
-                                    palette.star_each
-                                } else {
-                                    palette.star_normal
-                                };
-                                star_prims.push(DrawPrimitive {
-                                    kind: PrimKind::Star,
-                                    pos: [star_p.x as f32, star_p.y as f32],
-                                    size: [0.11 * scale_mul * grow, 0.11 * scale_mul * grow],
-                                    rotation: (time_sec * 7.5) as f32,
-                                    param0: 0.45,
-                                    param1: 0.0,
-                                    flags: 0,
-                                    color: [star_col[0], star_col[1], star_col[2], star_col[3] * alpha_mul],
-                                    accent: [1.0, 1.0, 1.0, 0.9],
-                                });
-                            }
+                            let (sp, _) = path.sample(slide_prog);
+                            star_layer.push(SpriteDraw::full(
+                                star_spr,
+                                [sp.x as f32, sp.y as f32],
+                                [half_r, half_r],
+                                (time_sec * 7.5) as f32,
+                                [tint_rgb[0], tint_rgb[1], tint_rgb[2], alpha_mul],
+                            ));
                         }
                     }
                 }
@@ -865,35 +881,30 @@ pub fn evaluate_scene(
         }
     }
 
-    // 星星显示顺序：默认新版（先出现者在上），旧版开启则反转
     if !cfg.legacy_star_order {
-        star_prims.reverse();
+        star_layer.reverse();
     }
 
-    // 按标准层级合成图元列表
-    primitives.extend(noise_prims);
-    primitives.extend(slide_tracks_prims);
-    primitives.extend(touch_prims);
-    primitives.extend(hold_prims);
-    primitives.extend(tap_prims);
-    primitives.extend(star_prims);
-    primitives.extend(burst_prims);
+    sprites.extend(noise_layer);
+    sprites.extend(slide_layer);
+    sprites.extend(touch_layer);
+    sprites.extend(hold_layer);
+    sprites.extend(tap_layer);
+    sprites.extend(star_layer);
+    sprites.extend(judge_layer);
 
-    // 6. 求值 Alpha 画面后处理滤镜
     let post_effects = if cfg.enable_alpha_effects && chart.alpha_enabled {
         evaluate_post_effects(chart, time_sec)
     } else {
         PostEffectState::default()
     };
 
-    // 7. 求值 Alpha 字幕
     let subtitles = if cfg.enable_alpha_effects && chart.alpha_enabled {
         evaluate_subtitles(chart, time_sec)
     } else {
         Vec::new()
     };
 
-    // 8. 组装 HUD 数据快照
     let current_bpm = chart
         .bpm_changes
         .iter()
@@ -921,9 +932,9 @@ pub fn evaluate_scene(
 
     FrameScene {
         time_sec,
-        background_color: palette.background,
+        background_color: [0.035, 0.04, 0.06, 1.0],
         background_dim: cfg.background_dim,
-        primitives,
+        sprites,
         post_effects,
         subtitles,
         hud: HudSnapshot {
@@ -938,19 +949,75 @@ pub fn evaluate_scene(
     }
 }
 
-fn make_burst(pos: Vec2, max_radius: f32, progress: f32, color: [f32; 4]) -> DrawPrimitive {
-    let p = progress.clamp(0.0, 1.0);
-    let r = max_radius * (0.45 + 0.85 * p);
-    DrawPrimitive {
-        kind: PrimKind::Burst,
-        pos: [pos.x as f32, pos.y as f32],
-        size: [r, r],
-        rotation: p * 1.4,
-        param0: p,
-        param1: 0.0,
-        flags: 0,
-        color: [color[0], color[1], color[2], (1.0 - p) * 0.92],
-        accent: [1.0, 1.0, 1.0, (1.0 - p) * 0.95],
+/// 真实 3-slice Hold 绘制（头帽 0..0.30 + 均匀拉伸中段 0.30..0.70 + 尾帽 0.70..1.0）。
+#[allow(clippy::too_many_arguments)]
+fn push_hold_3slice(
+    out: &mut Vec<SpriteDraw>,
+    sprite: SpriteId,
+    lane_ang: f64,
+    head_r: f64,
+    tail_r: f64,
+    half_w: f32,
+    rotation: f32,
+    tint: [f32; 4],
+    flags: u32,
+) {
+    let total_len = (head_r - tail_r).max(0.02) as f32;
+    let cap_h = (half_w * 0.85).min(total_len * 0.48);
+    let mid_len = (total_len - cap_h * 2.0).max(0.0);
+
+    // 1. 头帽（靠近外圈判定线一端）
+    let head_center_r = head_r - (cap_h * 0.5) as f64;
+    let hp = Vec2::from_polar(head_center_r, lane_ang);
+    out.push(SpriteDraw {
+        sprite,
+        pos: [hp.x as f32, hp.y as f32],
+        half_size: [half_w, cap_h * 0.5],
+        rotation,
+        uv_sub: [0.0, 0.0, 1.0, 0.30],
+        tint,
+        flags,
+    });
+
+    // 2. 中段机身（随 Hold 长度无畸变拉伸）
+    if mid_len > 0.002 {
+        let mid_r = tail_r + cap_h as f64 + (mid_len * 0.5) as f64;
+        let mp = Vec2::from_polar(mid_r, lane_ang);
+        out.push(SpriteDraw {
+            sprite,
+            pos: [mp.x as f32, mp.y as f32],
+            half_size: [half_w, mid_len * 0.5 + 0.002],
+            rotation,
+            uv_sub: [0.0, 0.30, 1.0, 0.70],
+            tint,
+            flags,
+        });
+    }
+
+    // 3. 尾帽（靠近圆心一端）
+    let tail_center_r = tail_r + (cap_h * 0.5) as f64;
+    let tp = Vec2::from_polar(tail_center_r, lane_ang);
+    out.push(SpriteDraw {
+        sprite,
+        pos: [tp.x as f32, tp.y as f32],
+        half_size: [half_w, cap_h * 0.5],
+        rotation,
+        uv_sub: [0.0, 0.70, 1.0, 1.0],
+        tint,
+        flags,
+    });
+}
+
+fn select_star_sprite(is_mine: bool, is_break: bool, is_each: bool, is_double: bool) -> SpriteId {
+    match (is_mine, is_break, is_each, is_double) {
+        (true, _, _, true) => SpriteId::StarMineDouble,
+        (true, _, _, false) => SpriteId::StarMine,
+        (_, true, _, true) => SpriteId::StarBreakDouble,
+        (_, true, _, false) => SpriteId::StarBreak,
+        (_, _, true, true) => SpriteId::StarEachDouble,
+        (_, _, true, false) => SpriteId::StarEach,
+        (_, _, _, true) => SpriteId::StarDouble,
+        _ => SpriteId::Star,
     }
 }
 
@@ -1066,7 +1133,7 @@ fn evaluate_post_effects(chart: &Chart, t: f64) -> PostEffectState {
             }
         }
     }
-
+    let _ = PI;
     state
 }
 

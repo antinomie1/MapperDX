@@ -25,7 +25,8 @@ fn synthesize_mix_wav_and_spectrogram() {
     let events = build_sfx_events(&parsed.chart);
     assert!(events.len() >= 4);
 
-    let bank = SfxBank::synthesized(sr);
+    let bank = SfxBank::default();
+    assert!(bank.loaded_count() >= 7, "应加载 assets/SFX 中的真实街机打击音 WAV");
     let mixed = mix_offline_pcm(Some(&bgm), &events, &bank, 0.0, 2.0, 0.7, 0.8);
     assert_eq!(mixed.frame_count(), (sr * 2) as usize);
 

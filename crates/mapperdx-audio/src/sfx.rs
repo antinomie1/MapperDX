@@ -1,7 +1,6 @@
-//! 原创 MIT 程序化打击音合成、外部 SFX 目录覆盖与高精度离线混音。
+//! 真实街机打击音 WAV 加载（自动定位 `assets/SFX` 并支持用户目录覆盖）与高精度离线混音。
 
-use std::f32::consts::TAU;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mapperdx_simai::{Chart, NoteKind};
 
@@ -15,15 +14,27 @@ pub enum SfxKind {
     Break = 2,
     Ex = 3,
     Slide = 4,
-    Touch = 5,
-    Hanabi = 6,
-    Clock = 7,
+    SlideBreak = 5,
+    Touch = 6,
+    Hanabi = 7,
+    Clock = 8,
 }
 
 impl SfxKind {
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 9;
+    pub const ALL: [SfxKind; 9] = [
+        Self::Answer,
+        Self::Tap,
+        Self::Break,
+        Self::Ex,
+        Self::Slide,
+        Self::SlideBreak,
+        Self::Touch,
+        Self::Hanabi,
+        Self::Clock,
+    ];
 
-    /// 兼容主流皮肤/音效包文件名（按优先级尝试加载）。
+    /// 兼容上游 Majdata / MiaCode 音效包文件名。
     pub fn file_candidates(self) -> &'static [&'static str] {
         match self {
             Self::Answer => &["answer.wav", "answer.ogg"],
@@ -31,6 +42,7 @@ impl SfxKind {
             Self::Break => &["break.wav", "break_tap.wav", "break.ogg"],
             Self::Ex => &["tap_ex.wav", "ex.wav", "tap_ex.ogg"],
             Self::Slide => &["slide.wav", "slide.ogg"],
+            Self::SlideBreak => &["break_slide.wav", "slide_break_slide.wav", "break.wav"],
             Self::Touch => &["touch.wav", "touch.ogg"],
             Self::Hanabi => &["touch_hanabi.wav", "hanabi.wav", "touch_hanabi.ogg"],
             Self::Clock => &["clock.wav", "clock.ogg"],
@@ -46,7 +58,31 @@ pub struct SfxEvent {
     pub gain: f32,
 }
 
-/// 内存常驻的 8 通道打击音音色库（交错立体声 f32 PCM）。
+/// 自动查找内置 `assets/SFX` 目录（按可执行文件同级 -> 工作目录 -> 开发工作区顺序探测）。
+pub fn default_sfx_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for rel in ["assets/SFX", "../assets/SFX", "../../assets/SFX"] {
+            let p = dir.join(rel);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    let cwd_assets = PathBuf::from("assets/SFX");
+    if cwd_assets.is_dir() {
+        return Some(cwd_assets);
+    }
+    let manifest_assets = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/SFX");
+    if manifest_assets.is_dir() {
+        return Some(manifest_assets);
+    }
+    None
+}
+
+/// 内存常驻打击音音色库（交错立体声 f32 PCM，直接解码自真实 WAV 资产）。
 #[derive(Debug, Clone)]
 pub struct SfxBank {
     pub sample_rate: u32,
@@ -54,52 +90,37 @@ pub struct SfxBank {
 }
 
 impl SfxBank {
-    /// 构建 100% 原创数学合成的 MIT 打击音库（零外部资产依赖）。
-    pub fn synthesized(sample_rate: u32) -> Self {
-        let clips = [
-            synth_answer(sample_rate),
-            synth_tap(sample_rate),
-            synth_break(sample_rate),
-            synth_ex(sample_rate),
-            synth_slide(sample_rate),
-            synth_touch(sample_rate),
-            synth_hanabi(sample_rate),
-            synth_clock(sample_rate),
-        ];
-        Self { sample_rate, clips }
-    }
+    /// 加载内置 `assets/SFX` 真实音效，并用可选的用户目录覆盖对应文件。
+    pub fn load_with_override(sample_rate: u32, custom_dir: Option<&Path>) -> Self {
+        let mut clips: [Vec<f32>; SfxKind::COUNT] = std::array::from_fn(|_| Vec::new());
+        let builtin = default_sfx_dir();
 
-    /// 从用户指定的外部 SFX 目录覆盖加载可用音频（缺失项自动保留内置合成音色）。
-    pub fn load_with_override(sample_rate: u32, dir: Option<&Path>) -> Self {
-        let mut bank = Self::synthesized(sample_rate);
-        let Some(folder) = dir else {
-            return bank;
-        };
-        if !folder.is_dir() {
-            return bank;
-        }
-        for kind in [
-            SfxKind::Answer,
-            SfxKind::Tap,
-            SfxKind::Break,
-            SfxKind::Ex,
-            SfxKind::Slide,
-            SfxKind::Touch,
-            SfxKind::Hanabi,
-            SfxKind::Clock,
-        ] {
-            for fname in kind.file_candidates() {
-                let p = folder.join(fname);
-                if p.is_file()
-                    && let Ok(track) = decode_audio_file(&p)
-                {
-                    let resampled = track.resample(sample_rate);
-                    bank.clips[kind as usize] = resampled.samples;
-                    break;
+        let search_dirs: Vec<&Path> = [custom_dir, builtin.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|d| d.is_dir())
+            .collect();
+
+        for kind in SfxKind::ALL {
+            'outer: for dir in &search_dirs {
+                for fname in kind.file_candidates() {
+                    let path = dir.join(fname);
+                    if path.is_file()
+                        && let Ok(track) = decode_audio_file(&path)
+                    {
+                        let resampled = track.resample(sample_rate);
+                        clips[kind as usize] = resampled.samples;
+                        break 'outer;
+                    }
                 }
             }
         }
-        bank
+
+        Self { sample_rate, clips }
+    }
+
+    pub fn loaded_count(&self) -> usize {
+        self.clips.iter().filter(|c| !c.is_empty()).count()
     }
 
     #[inline]
@@ -110,7 +131,7 @@ impl SfxBank {
 
 impl Default for SfxBank {
     fn default() -> Self {
-        Self::synthesized(DEFAULT_SAMPLE_RATE)
+        Self::load_with_override(DEFAULT_SAMPLE_RATE, None)
     }
 }
 
@@ -127,7 +148,7 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                 events.push(SfxEvent {
                     time_sec: note.time_sec,
                     kind: SfxKind::Answer,
-                    gain: 0.72,
+                    gain: 0.78,
                 });
                 let kind = if note.is_break {
                     SfxKind::Break
@@ -146,7 +167,7 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                 events.push(SfxEvent {
                     time_sec: note.time_sec,
                     kind: SfxKind::Answer,
-                    gain: 0.72,
+                    gain: 0.78,
                 });
                 events.push(SfxEvent {
                     time_sec: note.time_sec,
@@ -163,7 +184,7 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                     events.push(SfxEvent {
                         time_sec: note.time_sec + note.hold_sec,
                         kind: SfxKind::Answer,
-                        gain: 0.50,
+                        gain: 0.55,
                     });
                 }
             }
@@ -171,13 +192,13 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                 events.push(SfxEvent {
                     time_sec: note.time_sec,
                     kind: SfxKind::Touch,
-                    gain: 0.80,
+                    gain: 0.82,
                 });
                 if note.is_hanabi {
                     events.push(SfxEvent {
                         time_sec: note.time_sec,
                         kind: SfxKind::Hanabi,
-                        gain: 0.78,
+                        gain: 0.80,
                     });
                 }
             }
@@ -186,7 +207,7 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                     events.push(SfxEvent {
                         time_sec: note.time_sec,
                         kind: SfxKind::Answer,
-                        gain: 0.72,
+                        gain: 0.78,
                     });
                     events.push(SfxEvent {
                         time_sec: note.time_sec,
@@ -207,11 +228,11 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                     events.push(SfxEvent {
                         time_sec: tr.start_time(note.time_sec),
                         kind: if tr.is_break {
-                            SfxKind::Break
+                            SfxKind::SlideBreak
                         } else {
                             SfxKind::Slide
                         },
-                        gain: 0.76,
+                        gain: 0.80,
                     });
                 }
             }
@@ -225,7 +246,6 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // 同毫秒内同种音效去重，避免多押叠加爆音
     let mut deduped: Vec<SfxEvent> = Vec::with_capacity(events.len());
     for ev in events {
         let dup = deduped
@@ -240,7 +260,7 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
     deduped
 }
 
-/// 离线将 BGM 与打击音事件高精度混音为单个立体声 `AudioTrack`（供视频导出直接封装）。
+/// 离线将 BGM 与打击音事件高精度混音为单个立体声 `AudioTrack`。
 pub fn mix_offline_pcm(
     bgm: Option<&AudioTrack>,
     events: &[SfxEvent],
@@ -298,7 +318,6 @@ pub fn mix_offline_pcm(
         }
     }
 
-    // 温和软限幅（tanh），避免高密度段落削波失真
     for s in &mut out {
         if s.abs() > 0.85 {
             *s = s.tanh();
@@ -309,143 +328,4 @@ pub fn mix_offline_pcm(
         sample_rate: sr,
         samples: out,
     }
-}
-
-// --- 原创程序化 DSP 打击音合成器（纯数学公式，零外部素材） ---
-
-fn stereo_from_mono(mono: impl Fn(f32) -> f32, sr: u32, dur_sec: f32) -> Vec<f32> {
-    let frames = (dur_sec * sr as f32).ceil() as usize;
-    let mut out = Vec::with_capacity(frames * 2);
-    for i in 0..frames {
-        let t = i as f32 / sr as f32;
-        let v = mono(t).clamp(-1.0, 1.0);
-        out.push(v);
-        out.push(v);
-    }
-    out
-}
-
-fn lcg_noise(idx: u32) -> f32 {
-    let x = idx.wrapping_mul(1664525).wrapping_add(1013904223);
-    ((x >> 9) as f32 / (1u32 << 23) as f32) * 2.0 - 1.0
-}
-
-fn synth_answer(sr: u32) -> Vec<f32> {
-    // 清脆短促的高频节拍提示音（Answer）
-    stereo_from_mono(
-        |t| {
-            let env = (-t * 72.0).exp();
-            let s1 = (TAU * 1580.0 * t).sin();
-            let s2 = (TAU * 3160.0 * t).sin() * 0.45;
-            (s1 + s2) * env * 0.52
-        },
-        sr,
-        0.055,
-    )
-}
-
-fn synth_tap(sr: u32) -> Vec<f32> {
-    // 有力且干净的鼓点瞬态（Tap）
-    stereo_from_mono(
-        |t| {
-            let env = (-t * 36.0).exp();
-            let pitch = 420.0 + 780.0 * (-t * 90.0).exp();
-            let body = (TAU * pitch * t).sin();
-            let click = lcg_noise((t * sr as f32) as u32) * (-t * 140.0).exp() * 0.35;
-            (body * 0.65 + click) * env * 0.68
-        },
-        sr,
-        0.085,
-    )
-}
-
-fn synth_break(sr: u32) -> Vec<f32> {
-    // 绝赞：厚重低频冲击 + 明亮金属泛音群（Break）
-    stereo_from_mono(
-        |t| {
-            let punch_env = (-t * 18.0).exp();
-            let bell_env = (-t * 11.0).exp();
-            let punch = (TAU * (190.0 + 520.0 * (-t * 60.0).exp()) * t).sin() * punch_env * 0.65;
-            let bell = ((TAU * 1318.5 * t).sin()
-                + 0.7 * (TAU * 1975.5 * t).sin()
-                + 0.5 * (TAU * 2637.0 * t).sin())
-                * bell_env
-                * 0.28;
-            let sparkle = lcg_noise((t * sr as f32) as u32) * (-t * 65.0).exp() * 0.25;
-            (punch + bell + sparkle) * 0.78
-        },
-        sr,
-        0.24,
-    )
-}
-
-fn synth_ex(sr: u32) -> Vec<f32> {
-    // EX 保护套：通透明亮和弦音色
-    stereo_from_mono(
-        |t| {
-            let env = (-t * 22.0).exp();
-            let chord = (TAU * 1046.5 * t).sin()
-                + 0.65 * (TAU * 1568.0 * t).sin()
-                + 0.45 * (TAU * 2093.0 * t).sin();
-            chord * env * 0.34
-        },
-        sr,
-        0.14,
-    )
-}
-
-fn synth_slide(sr: u32) -> Vec<f32> {
-    // Slide 滑星：轻盈上扬扫频气音
-    stereo_from_mono(
-        |t| {
-            let attack = (t / 0.012).min(1.0);
-            let decay = (-t * 16.0).exp();
-            let freq = 620.0 + 1850.0 * (1.0 - (-t * 14.0).exp());
-            let tone = (TAU * freq * t).sin() * 0.45;
-            let air = lcg_noise((t * sr as f32) as u32) * 0.22;
-            (tone + air) * attack * decay * 0.65
-        },
-        sr,
-        0.18,
-    )
-}
-
-fn synth_touch(sr: u32) -> Vec<f32> {
-    // Touch 触控：清澈水滴晶体声
-    stereo_from_mono(
-        |t| {
-            let env = (-t * 34.0).exp();
-            let freq = 1180.0 + 460.0 * (-t * 75.0).exp();
-            ((TAU * freq * t).sin() + 0.35 * (TAU * freq * 2.0 * t).sin()) * env * 0.55
-        },
-        sr,
-        0.09,
-    )
-}
-
-fn synth_hanabi(sr: u32) -> Vec<f32> {
-    // Hanabi 烟花：扩散沙铃与高频星火
-    stereo_from_mono(
-        |t| {
-            let attack = (t / 0.018).min(1.0);
-            let decay = (-t * 8.5).exp();
-            let noise = lcg_noise((t * sr as f32) as u32);
-            let shimmer = (TAU * 2400.0 * t).sin() * 0.25 + (TAU * 3520.0 * t).sin() * 0.18;
-            (noise * 0.42 + shimmer) * attack * decay * 0.72
-        },
-        sr,
-        0.34,
-    )
-}
-
-fn synth_clock(sr: u32) -> Vec<f32> {
-    // 节拍器木鱼声
-    stereo_from_mono(
-        |t| {
-            let env = (-t * 95.0).exp();
-            (TAU * 920.0 * t).sin() * env * 0.55
-        },
-        sr,
-        0.04,
-    )
 }

@@ -1,13 +1,13 @@
-//! 基于 `wgpu` 的单次实例化解析 SDF 高性能渲染器 + 离屏无头 GPU 目标。
-//!
-//! 既可直接嵌入 `nsh-gpu::GpuRenderer`，也可供视频导出或外部游戏引擎（如类 AstroDX 前端）复用。
+//! 基于 `wgpu` 的真实纹理精灵批次渲染器与无头离屏目标（支持热切换 DX/SD/自定义皮肤图集）。
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
+use crate::config::SkinPreset;
 use crate::scene::FrameScene;
+use crate::skin::SkinAtlas;
 
-const CHART_SHADER_WGSL: &str = include_str!("chart.wgsl");
+const SPRITE_SHADER_WGSL: &str = include_str!("sprite.wgsl");
 const MAX_INSTANCES: usize = 4096;
 
 #[repr(C)]
@@ -24,33 +24,41 @@ struct Uniforms {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct InstanceRaw {
     pos: [f32; 2],
-    size: [f32; 2],
-    params: [f32; 4],
-    color: [f32; 4],
-    accent: [f32; 4],
+    half_size: [f32; 2],
+    uv_rect: [f32; 4],
+    tint: [f32; 4],
+    rotation: f32,
     flags: u32,
-    _pad: [u32; 3],
+    _pad: [u32; 2],
 }
 
-/// 通用 `wgpu` 谱面渲染器：持有可复用的管线、Uniform 与实例缓冲区。
+/// 通用 `wgpu` 纹理精灵谱面渲染器（单次实例化 Draw Call 渲染整帧真实皮肤贴图）。
 pub struct WgpuChartRenderer {
     format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
+    atlas: SkinAtlas,
     instance_buf: wgpu::Buffer,
     instance_scratch: Vec<InstanceRaw>,
 }
 
 impl WgpuChartRenderer {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        atlas: SkinAtlas,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mapperdx_chart_sdf_shader"),
-            source: wgpu::ShaderSource::Wgsl(CHART_SHADER_WGSL.into()),
+            label: Some("mapperdx_sprite_shader"),
+            source: wgpu::ShaderSource::Wgsl(SPRITE_SHADER_WGSL.into()),
         });
 
         let uniform_init = Uniforms {
-            transform: [0.85, 0.85, 1.0, 0.0],
+            transform: [0.88, 0.88, 1.0, 0.0],
             view_extra: [0.0; 4],
             fx0: [1.0, 0.0, 0.0, 0.0],
             fx1: [0.0; 4],
@@ -62,31 +70,59 @@ impl WgpuChartRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("mapperdx_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mapperdx_atlas_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
         });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mapperdx_bg"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mapperdx_sprite_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
+
+        let bind_group = upload_atlas_bind_group(
+            device,
+            queue,
+            &bind_group_layout,
+            &uniform_buf,
+            &sampler,
+            &atlas,
+        );
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mapperdx_pl"),
+            label: Some("mapperdx_sprite_pl"),
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
@@ -118,10 +154,10 @@ impl WgpuChartRenderer {
                 wgpu::VertexAttribute {
                     offset: 48,
                     shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
+                    format: wgpu::VertexFormat::Float32,
                 },
                 wgpu::VertexAttribute {
-                    offset: 64,
+                    offset: 52,
                     shader_location: 5,
                     format: wgpu::VertexFormat::Uint32,
                 },
@@ -129,7 +165,7 @@ impl WgpuChartRenderer {
         };
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mapperdx_chart_pipeline"),
+            label: Some("mapperdx_sprite_pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -158,7 +194,7 @@ impl WgpuChartRenderer {
         });
 
         let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mapperdx_instances"),
+            label: Some("mapperdx_sprite_instances"),
             size: (MAX_INSTANCES * std::mem::size_of::<InstanceRaw>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -168,7 +204,10 @@ impl WgpuChartRenderer {
             format,
             pipeline,
             uniform_buf,
+            bind_group_layout,
+            sampler,
             bind_group,
+            atlas,
             instance_buf,
             instance_scratch: Vec::with_capacity(512),
         }
@@ -178,7 +217,23 @@ impl WgpuChartRenderer {
         self.format
     }
 
-    /// 将一帧 `FrameScene` 编码进任意 `wgpu::TextureView`（单次实例化 Draw Call）。
+    pub fn skin_key(&self) -> &str {
+        &self.atlas.skin_key
+    }
+
+    /// 热切换皮肤图集（DX / SD / 自定义皮肤目录）。
+    pub fn set_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: SkinAtlas) {
+        self.bind_group = upload_atlas_bind_group(
+            device,
+            queue,
+            &self.bind_group_layout,
+            &self.uniform_buf,
+            &self.sampler,
+            &atlas,
+        );
+        self.atlas = atlas;
+    }
+
     pub fn render(
         &mut self,
         queue: &wgpu::Queue,
@@ -191,8 +246,7 @@ impl WgpuChartRenderer {
         let w = width.max(1) as f32;
         let h = height.max(1) as f32;
         let min_dim = w.min(h);
-        // 保持正圆盘面并预留约 12% 边距
-        let margin = 0.86;
+        let margin = 0.90;
         let sx = (min_dim / w) * margin;
         let sy = (min_dim / h) * margin;
         let fx = &scene.post_effects;
@@ -217,15 +271,20 @@ impl WgpuChartRenderer {
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         self.instance_scratch.clear();
-        for p in scene.primitives.iter().take(MAX_INSTANCES) {
+        for sp in scene.sprites.iter().take(MAX_INSTANCES) {
+            let entry = self.atlas.entry(sp.sprite);
+            let u0 = entry.u0 + (entry.u1 - entry.u0) * sp.uv_sub[0];
+            let v0 = entry.v0 + (entry.v1 - entry.v0) * sp.uv_sub[1];
+            let u1 = entry.u0 + (entry.u1 - entry.u0) * sp.uv_sub[2];
+            let v1 = entry.v0 + (entry.v1 - entry.v0) * sp.uv_sub[3];
             self.instance_scratch.push(InstanceRaw {
-                pos: p.pos,
-                size: p.size,
-                params: [p.rotation, p.param0, p.param1, (p.kind as u32) as f32],
-                color: p.color,
-                accent: p.accent,
-                flags: p.flags,
-                _pad: [0; 3],
+                pos: sp.pos,
+                half_size: sp.half_size,
+                uv_rect: [u0, v0, u1, v1],
+                tint: sp.tint,
+                rotation: sp.rotation,
+                flags: sp.flags,
+                _pad: [0; 2],
             });
         }
 
@@ -240,7 +299,7 @@ impl WgpuChartRenderer {
 
         let bg = scene.background_color;
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mapperdx_chart_pass"),
+            label: Some("mapperdx_sprite_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 depth_slice: None,
@@ -270,7 +329,70 @@ impl WgpuChartRenderer {
     }
 }
 
-/// 无头离屏 GPU 渲染目标（供高速视频导出直接输出 RGBA8 帧，零窗口依赖）。
+fn upload_atlas_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    atlas: &SkinAtlas,
+) -> wgpu::BindGroup {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("mapperdx_skin_atlas"),
+        size: wgpu::Extent3d {
+            width: atlas.width,
+            height: atlas.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &atlas.pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(atlas.width * 4),
+            rows_per_image: Some(atlas.height),
+        },
+        wgpu::Extent3d {
+            width: atlas.width,
+            height: atlas.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("mapperdx_sprite_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+/// 无头离屏 GPU 渲染目标（供高速视频导出直接输出真实皮肤 RGBA8 帧）。
 pub struct OffscreenGpuTarget {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -284,8 +406,12 @@ pub struct OffscreenGpuTarget {
 }
 
 impl OffscreenGpuTarget {
-    /// 尝试创建无头 `wgpu` 设备与离屏纹理；若无可用 GPU 适配器返回 `None`（调用方可无缝回退 CPU 渲染器）。
-    pub fn try_new(width: u32, height: u32) -> Option<Self> {
+    pub fn try_new(
+        width: u32,
+        height: u32,
+        preset: SkinPreset,
+        custom_skin_dir: Option<&std::path::Path>,
+    ) -> Option<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -302,7 +428,8 @@ impl OffscreenGpuTarget {
         .ok()?;
 
         let format = wgpu::TextureFormat::Rgba8Unorm;
-        let renderer = WgpuChartRenderer::new(&device, format);
+        let atlas = SkinAtlas::load(preset, custom_skin_dir);
+        let renderer = WgpuChartRenderer::new(&device, &queue, format, atlas);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("mapperdx_offscreen_tex"),
             size: wgpu::Extent3d {
@@ -343,7 +470,6 @@ impl OffscreenGpuTarget {
         })
     }
 
-    /// 渲染一帧并回读紧凑 RGBA8 像素数据写入 `dst`（长度 `width * height * 4`）。
     pub fn render_to_rgba(&mut self, scene: &FrameScene, dst: &mut Vec<u8>) {
         let mut encoder = self
             .device
