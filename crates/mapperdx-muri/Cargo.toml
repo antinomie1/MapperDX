@@ -1,0 +1,13 @@
+[package]
+name = "mapperdx-muri"
+description = "高性能 maimaiDX 谱面无理分析引擎（180 TPS 静态与动态五类无理检测）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mapperdx-simai.workspace = true
+serde.workspace = true

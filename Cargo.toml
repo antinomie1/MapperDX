@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/mapperdx-simai",
+    "crates/mapperdx-muri",
 ]
 
 [workspace.package]
@@ -13,6 +14,7 @@ authors = ["MapperDX Contributors"]
 rust-version = "1.97"
 
 [workspace.dependencies]
+mapperdx-simai = { path = "crates/mapperdx-simai" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
