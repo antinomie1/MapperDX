@@ -1,22 +1,32 @@
-//! 真实皮肤贴图图集加载与打包器（直接加载 `assets/skin/dx`、`assets/skin/sd` 或外部皮肤目录 PNG）。
+//! 真实皮肤与官机光效贴图图集加载器（直接打包上游 DX/SD/通用光效 PNG，零代码假绘）。
 
 use std::path::{Path, PathBuf};
 
 use image::GenericImageView;
+use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
 
 use crate::config::SkinPreset;
 
-/// 图集尺寸（4096×4096 完整原分辨率容纳全部 100+ DX/SD 真实皮肤 PNG，零裁剪零跳过）。
+/// 图集尺寸（4096×4096 容纳全部 130+ DX/SD 皮肤 + 官机光效 + JUST 判定贴图，pad=8 防 Mipmap 渗色）。
 pub const ATLAS_W: u32 = 4096;
 pub const ATLAS_H: u32 = 4096;
 
-/// 精灵唯一 ID（一一对应上游 Majdata / MiaCode 皮肤文件名）。
+/// 曲目背景封面图（用于播放器圆盘背景暗化合成，对标 MiaCode / 官机）。
+#[derive(Debug, Clone)]
+pub struct BackgroundImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// 精灵唯一 ID（一一对应上游 MajdataViewAlpha / MajdataPlay 真实贴图文件）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpriteId {
     WhitePixel,
     Outline,
     JudgeArea,
+    JudgeLineMagical,
 
     Tap,
     TapEach,
@@ -32,6 +42,9 @@ pub enum SpriteId {
     HoldBreakOn,
     HoldEx,
     HoldMine,
+    HoldEnd,
+    HoldEachEnd,
+    HoldBreakEnd,
 
     Star,
     StarDouble,
@@ -75,72 +88,121 @@ pub enum SpriteId {
     TouchHoldMine(u8),
     TouchHoldBorderMine,
 
+    // 判定文字 & Slide JUST 横幅
     JudgePerfect,
     JudgeBreak,
     TouchJust,
+    JustStrL,
+    JustStrR,
+    JustCurvL,
+    JustCurvR,
+    JustWifiU,
+    JustWifiD,
+
+    // 同押连接金弧 & 引导圆
+    EachLine1,
+    EachLine2,
+    EachLine3,
+    EachLine4,
+    CircleGlow,
+
+    // 官机判定爆炸光效 & 花火粒子 & Alpha 噪域
+    HexBurst,
+    BreakRingFlash,
+    FireworkColor,
+    FireworkRays,
+    StarWhite,
+    TouchEffRing,
+    TouchEffPart1,
+    TouchEffPart2,
+    TouchHover,
 }
 
 impl SpriteId {
-    pub const COUNT: usize = 104;
+    pub const COUNT: usize = 129;
 
     pub fn index(self) -> usize {
         match self {
             Self::WhitePixel => 0,
             Self::Outline => 1,
             Self::JudgeArea => 2,
-            Self::Tap => 3,
-            Self::TapEach => 4,
-            Self::TapBreak => 5,
-            Self::TapEx => 6,
-            Self::TapMine => 7,
-            Self::Hold => 8,
-            Self::HoldOn => 9,
-            Self::HoldEach => 10,
-            Self::HoldEachOn => 11,
-            Self::HoldBreak => 12,
-            Self::HoldBreakOn => 13,
-            Self::HoldEx => 14,
-            Self::HoldMine => 15,
-            Self::Star => 16,
-            Self::StarDouble => 17,
-            Self::StarEach => 18,
-            Self::StarEachDouble => 19,
-            Self::StarBreak => 20,
-            Self::StarBreakDouble => 21,
-            Self::StarEx => 22,
-            Self::StarExDouble => 23,
-            Self::StarMine => 24,
-            Self::StarMineDouble => 25,
-            Self::Slide => 26,
-            Self::SlideEach => 27,
-            Self::SlideBreak => 28,
-            Self::SlideMine => 29,
-            Self::Wifi(k) => 30 + (k.min(10) as usize),
-            Self::WifiEach(k) => 41 + (k.min(10) as usize),
-            Self::WifiBreak(k) => 52 + (k.min(10) as usize),
-            Self::WifiMine(k) => 63 + (k.min(10) as usize),
-            Self::Touch => 74,
-            Self::TouchEach => 75,
-            Self::TouchBreak => 76,
-            Self::TouchMine => 77,
-            Self::TouchPoint => 78,
-            Self::TouchPointEach => 79,
-            Self::TouchBreakPoint => 80,
-            Self::TouchBorder2 => 81,
-            Self::TouchBorder3 => 82,
-            Self::TouchBorder2Each => 83,
-            Self::TouchBorder3Each => 84,
-            Self::TouchBreakBorder2 => 85,
-            Self::TouchBreakBorder3 => 86,
-            Self::TouchHold(k) => 87 + (k.min(3) as usize),
-            Self::TouchHoldBorder => 91,
-            Self::TouchHoldBreak(k) => 92 + (k.min(3) as usize),
-            Self::TouchHoldBreakBorder => 96,
-            Self::TouchHoldMine(k) => 97 + (k.min(3) as usize),
-            Self::TouchHoldBorderMine => 101,
-            Self::JudgePerfect => 102,
-            Self::JudgeBreak => 103,
-            Self::TouchJust => 102, // 复用/按文件加载，下面扩展精确映射
+            Self::JudgeLineMagical => 3,
+            Self::Tap => 4,
+            Self::TapEach => 5,
+            Self::TapBreak => 6,
+            Self::TapEx => 7,
+            Self::TapMine => 8,
+            Self::Hold => 9,
+            Self::HoldOn => 10,
+            Self::HoldEach => 11,
+            Self::HoldEachOn => 12,
+            Self::HoldBreak => 13,
+            Self::HoldBreakOn => 14,
+            Self::HoldEx => 15,
+            Self::HoldMine => 16,
+            Self::HoldEnd => 17,
+            Self::HoldEachEnd => 18,
+            Self::HoldBreakEnd => 19,
+            Self::Star => 20,
+            Self::StarDouble => 21,
+            Self::StarEach => 22,
+            Self::StarEachDouble => 23,
+            Self::StarBreak => 24,
+            Self::StarBreakDouble => 25,
+            Self::StarEx => 26,
+            Self::StarExDouble => 27,
+            Self::StarMine => 28,
+            Self::StarMineDouble => 29,
+            Self::Slide => 30,
+            Self::SlideEach => 31,
+            Self::SlideBreak => 32,
+            Self::SlideMine => 33,
+            Self::Wifi(k) => 34 + (k.min(10) as usize),
+            Self::WifiEach(k) => 45 + (k.min(10) as usize),
+            Self::WifiBreak(k) => 56 + (k.min(10) as usize),
+            Self::WifiMine(k) => 67 + (k.min(10) as usize),
+            Self::Touch => 78,
+            Self::TouchEach => 79,
+            Self::TouchBreak => 80,
+            Self::TouchMine => 81,
+            Self::TouchPoint => 82,
+            Self::TouchPointEach => 83,
+            Self::TouchBreakPoint => 84,
+            Self::TouchBorder2 => 85,
+            Self::TouchBorder3 => 86,
+            Self::TouchBorder2Each => 87,
+            Self::TouchBorder3Each => 88,
+            Self::TouchBreakBorder2 => 89,
+            Self::TouchBreakBorder3 => 90,
+            Self::TouchHold(k) => 91 + (k.min(3) as usize),
+            Self::TouchHoldBorder => 95,
+            Self::TouchHoldBreak(k) => 96 + (k.min(3) as usize),
+            Self::TouchHoldBreakBorder => 100,
+            Self::TouchHoldMine(k) => 101 + (k.min(3) as usize),
+            Self::TouchHoldBorderMine => 105,
+            Self::JudgePerfect => 106,
+            Self::JudgeBreak => 107,
+            Self::TouchJust => 108,
+            Self::JustStrL => 109,
+            Self::JustStrR => 110,
+            Self::JustCurvL => 111,
+            Self::JustCurvR => 112,
+            Self::JustWifiU => 113,
+            Self::JustWifiD => 114,
+            Self::EachLine1 => 115,
+            Self::EachLine2 => 116,
+            Self::EachLine3 => 117,
+            Self::EachLine4 => 118,
+            Self::CircleGlow => 119,
+            Self::HexBurst => 120,
+            Self::BreakRingFlash => 121,
+            Self::FireworkColor => 122,
+            Self::FireworkRays => 123,
+            Self::StarWhite => 124,
+            Self::TouchEffRing => 125,
+            Self::TouchEffPart1 => 126,
+            Self::TouchEffPart2 => 127,
+            Self::TouchHover => 128,
         }
     }
 
@@ -149,6 +211,7 @@ impl SpriteId {
             Self::WhitePixel => return None,
             Self::Outline => "outline.png".into(),
             Self::JudgeArea => "judge_area.png".into(),
+            Self::JudgeLineMagical => "JudgeLine_Magical.png".into(),
             Self::Tap => "tap.png".into(),
             Self::TapEach => "tap_each.png".into(),
             Self::TapBreak => "tap_break.png".into(),
@@ -162,6 +225,9 @@ impl SpriteId {
             Self::HoldBreakOn => "hold_break_on.png".into(),
             Self::HoldEx => "hold_ex.png".into(),
             Self::HoldMine => "hold_mine.png".into(),
+            Self::HoldEnd => "Hold_End.png".into(),
+            Self::HoldEachEnd => "Hold_Each_End.png".into(),
+            Self::HoldBreakEnd => "Hold_Break_End.png".into(),
             Self::Star => "star.png".into(),
             Self::StarDouble => "star_double.png".into(),
             Self::StarEach => "star_each.png".into(),
@@ -202,14 +268,63 @@ impl SpriteId {
             Self::JudgePerfect => "judge_text_cPerfect.png".into(),
             Self::JudgeBreak => "judge_text_break.png".into(),
             Self::TouchJust => "touch_just.png".into(),
+            Self::JustStrL => "just_str_l.png".into(),
+            Self::JustStrR => "just_str_r.png".into(),
+            Self::JustCurvL => "just_curv_l.png".into(),
+            Self::JustCurvR => "just_curv_r.png".into(),
+            Self::JustWifiU => "just_wifi_u.png".into(),
+            Self::JustWifiD => "just_wifi_d.png".into(),
+            Self::EachLine1 => "EachLine1.png".into(),
+            Self::EachLine2 => "EachLine2.png".into(),
+            Self::EachLine3 => "EachLine3.png".into(),
+            Self::EachLine4 => "EachLine4.png".into(),
+            Self::CircleGlow => "Circle.png".into(),
+            Self::HexBurst => "Hex.png".into(),
+            Self::BreakRingFlash => "Break.png".into(),
+            Self::FireworkColor => "Firework.png".into(),
+            Self::FireworkRays => "Firework_new.png".into(),
+            Self::StarWhite => "StarWhite.png".into(),
+            Self::TouchEffRing => "TouchEff.png".into(),
+            Self::TouchEffPart1 => "TouchEffparts_01.png".into(),
+            Self::TouchEffPart2 => "TouchEffparts_02.png".into(),
+            Self::TouchHover => "TouchHover.png".into(),
         };
         Some(s)
+    }
+
+    /// 针对超大尺寸柔光/花火贴图设定最优打包上限，保证单张 4096×4096 图集零遗漏容纳全部 128 张精灵。
+    fn max_pack_dim(self) -> Option<u32> {
+        match self {
+            Self::BreakRingFlash
+            | Self::FireworkColor
+            | Self::FireworkRays
+            | Self::JudgeLineMagical => Some(512),
+            Self::TouchEffRing => Some(256),
+            Self::EachLine1 | Self::EachLine2 | Self::EachLine3 | Self::EachLine4 => Some(768),
+            Self::JustWifiU | Self::JustWifiD => Some(440),
+            _ => None,
+        }
     }
 
     pub fn all_packable() -> Vec<SpriteId> {
         let mut v = vec![
             Self::Outline,
             Self::JudgeArea,
+            Self::JudgeLineMagical,
+            Self::EachLine1,
+            Self::EachLine2,
+            Self::EachLine3,
+            Self::EachLine4,
+            Self::CircleGlow,
+            Self::HexBurst,
+            Self::BreakRingFlash,
+            Self::FireworkColor,
+            Self::FireworkRays,
+            Self::StarWhite,
+            Self::TouchEffRing,
+            Self::TouchEffPart1,
+            Self::TouchEffPart2,
+            Self::TouchHover,
             Self::Tap,
             Self::TapEach,
             Self::TapBreak,
@@ -223,6 +338,9 @@ impl SpriteId {
             Self::HoldBreakOn,
             Self::HoldEx,
             Self::HoldMine,
+            Self::HoldEnd,
+            Self::HoldEachEnd,
+            Self::HoldBreakEnd,
             Self::Star,
             Self::StarDouble,
             Self::StarEach,
@@ -255,6 +373,13 @@ impl SpriteId {
             Self::TouchHoldBorderMine,
             Self::JudgePerfect,
             Self::JudgeBreak,
+            Self::TouchJust,
+            Self::JustStrL,
+            Self::JustStrR,
+            Self::JustCurvL,
+            Self::JustCurvR,
+            Self::JustWifiU,
+            Self::JustWifiD,
         ];
         for k in 0..=10 {
             v.push(Self::Wifi(k));
@@ -331,14 +456,16 @@ impl SkinAtlas {
             if p_dir.is_dir() {
                 search_dirs.push(p_dir);
             }
-            // SD 缺失部分贴图时自动回退 DX（对齐 MajdataViewAlpha 兼容策略）
             let dx_dir = root.join("dx");
             if dx_dir.is_dir() && preset != SkinPreset::Dx {
                 search_dirs.push(dx_dir);
             }
+            let common_dir = root.join("common");
+            if common_dir.is_dir() {
+                search_dirs.push(common_dir);
+            }
         }
 
-        // 先加载全部存在的 PNG 并按高度降序排布（Shelf Packing 空间利用率极高）
         let mut decoded: Vec<(SpriteId, u32, u32, Vec<u8>)> = Vec::new();
         for sprite in SpriteId::all_packable() {
             let Some(fname) = sprite.filename() else {
@@ -347,8 +474,14 @@ impl SkinAtlas {
             for dir in &search_dirs {
                 let p = dir.join(&fname);
                 if p.is_file()
-                    && let Ok(img) = image::open(&p)
+                    && let Ok(mut img) = image::open(&p)
                 {
+                    if let Some(max_d) = sprite.max_pack_dim() {
+                        let (ow, oh) = img.dimensions();
+                        if ow > max_d || oh > max_d {
+                            img = img.resize(max_d, max_d, FilterType::Triangle);
+                        }
+                    }
                     let (w, h) = img.dimensions();
                     let rgba = img.to_rgba8();
                     decoded.push((sprite, w, h, rgba.into_raw()));
@@ -363,27 +496,27 @@ impl SkinAtlas {
         let mut pixels = vec![0u8; (atlas_w * atlas_h * 4) as usize];
         let mut entries = vec![AtlasEntry::default(); SpriteId::COUNT];
 
-        // 左上角 (1,1)..(3,3) 放置 2×2 纯白像素块供纯色遮罩/无理垫片使用
-        for y in 1..3 {
-            for x in 1..3 {
+        // 左上角放置 4×4 纯白像素块
+        for y in 2..6 {
+            for x in 2..6 {
                 let off = ((y * atlas_w + x) * 4) as usize;
                 pixels[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
             }
         }
         entries[SpriteId::WhitePixel.index()] = AtlasEntry {
-            u0: 1.5 / atlas_w as f32,
-            v0: 1.5 / atlas_h as f32,
-            u1: 2.5 / atlas_w as f32,
-            v1: 2.5 / atlas_h as f32,
+            u0: 3.0 / atlas_w as f32,
+            v0: 3.0 / atlas_h as f32,
+            u1: 5.0 / atlas_w as f32,
+            v1: 5.0 / atlas_h as f32,
             width: 2,
             height: 2,
             loaded: true,
         };
 
-        let pad = 2u32;
-        let mut cur_x = 6u32;
-        let mut cur_y = 2u32;
-        let mut shelf_h = 4u32;
+        let pad = 8u32;
+        let mut cur_x = 12u32;
+        let mut cur_y = 8u32;
+        let mut shelf_h = 8u32;
         let mut loaded_sprites = 0usize;
 
         for (sprite, sw, sh, raw) in decoded {
@@ -432,7 +565,6 @@ impl SkinAtlas {
         if e.loaded {
             e
         } else {
-            // 若个别衍生贴图（如 mine）在自定义包中缺失，回退到基础形态
             let fallback = match id {
                 SpriteId::TapEach | SpriteId::TapBreak | SpriteId::TapMine => SpriteId::Tap,
                 SpriteId::HoldOn
@@ -458,6 +590,7 @@ impl SkinAtlas {
                 SpriteId::TouchHoldBreakBorder | SpriteId::TouchHoldBorderMine => {
                     SpriteId::TouchHoldBorder
                 }
+                SpriteId::JudgeLineMagical => SpriteId::Outline,
                 _ => SpriteId::WhitePixel,
             };
             self.entries[fallback.index()]
@@ -532,10 +665,18 @@ pub fn discover_skin_packs(root: &Path) -> Vec<SkinPackInfo> {
     found
 }
 
-/// 加载曲目封面图片（PNG/JPEG）为 RGBA8 像素数据。
-pub fn load_rgba_image(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
-    let img = image::open(path).map_err(|e| format!("读取图像失败: {e}"))?;
+/// 加载曲目封面图片（PNG/JPEG）为 RGBA8 背景对象（自动限宽 1080px 保持轻量）。
+pub fn load_rgba_image(path: &Path) -> Result<BackgroundImage, String> {
+    let mut img = image::open(path).map_err(|e| format!("读取图像失败: {e}"))?;
+    let (ow, oh) = img.dimensions();
+    if ow > 1080 || oh > 1080 {
+        img = img.resize(1080, 1080, FilterType::Triangle);
+    }
     let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    Ok((w, h, rgba.into_raw()))
+    let (width, height) = rgba.dimensions();
+    Ok(BackgroundImage {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
 }

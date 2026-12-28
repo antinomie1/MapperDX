@@ -4,8 +4,10 @@
 
 pub mod config;
 pub mod cpu_renderer;
+pub mod effects;
 pub mod scene;
 pub mod skin;
+pub mod timing;
 pub mod wgpu_renderer;
 
 pub use config::{CenterDisplayMode, JudgeLineStyle, PlayerConfig, SkinPreset};
@@ -14,5 +16,8 @@ pub use scene::{
     ActiveSubtitle, FrameScene, GameplayState, HudSnapshot, PostEffectState, PreparedChart,
     SpriteDraw, evaluate_scene,
 };
-pub use skin::{SkinAtlas, SkinPackInfo, SpriteId, default_skin_root, discover_skin_packs};
+pub use skin::{
+    BackgroundImage, SkinAtlas, SkinPackInfo, SpriteId, default_skin_root, discover_skin_packs,
+    load_rgba_image,
+};
 pub use wgpu_renderer::{OffscreenGpuTarget, WgpuChartRenderer};

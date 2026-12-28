@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -56,9 +57,30 @@ struct PlaybackShared {
     /// 无硬件音频输出流时的虚拟时钟同步基准
     has_hw_stream: bool,
     last_virtual_tick: Instant,
+    /// 亚毫秒级连续时钟锚点（彻底消除 23~46ms 音频回调阶梯跳变导致的音符抽搐）
+    clock_epoch: Instant,
+    atomic_pos_bits: Arc<AtomicU64>,
+    atomic_anchor_nanos: Arc<AtomicU64>,
+    atomic_rate_bits: Arc<AtomicU64>,
+    atomic_dur_bits: Arc<AtomicU64>,
+    atomic_playing: Arc<AtomicBool>,
 }
 
 impl PlaybackShared {
+    #[inline]
+    fn publish_atomic(&self) {
+        let now_ns = self.clock_epoch.elapsed().as_nanos() as u64;
+        let rate = self.settings.playback_rate.clamp(0.25, 2.0);
+        self.atomic_pos_bits
+            .store(self.position_sec.to_bits(), Ordering::Release);
+        self.atomic_anchor_nanos.store(now_ns, Ordering::Release);
+        self.atomic_rate_bits
+            .store(rate.to_bits(), Ordering::Relaxed);
+        self.atomic_dur_bits
+            .store(self.duration_sec.to_bits(), Ordering::Relaxed);
+        self.atomic_playing.store(self.playing, Ordering::Release);
+    }
+
     fn sync_virtual_clock(&mut self) {
         if self.has_hw_stream {
             return;
@@ -69,6 +91,7 @@ impl PlaybackShared {
         if self.playing {
             self.position_sec += dt * self.settings.playback_rate.clamp(0.25, 2.0);
             self.handle_loop_or_end();
+            self.publish_atomic();
         }
     }
 
@@ -79,11 +102,13 @@ impl PlaybackShared {
         {
             self.position_sec = a;
             self.reset_sfx_cursor();
+            self.publish_atomic();
             return;
         }
         if self.duration_sec > 0.0 && self.position_sec >= self.duration_sec {
             self.position_sec = self.duration_sec;
             self.playing = false;
+            self.publish_atomic();
         }
     }
 
@@ -189,32 +214,65 @@ impl PlaybackShared {
                 break;
             }
         }
+        self.publish_atomic();
     }
 }
 
-/// 线程安全只读播放时钟句柄（可自由跨线程传递到 GPU 渲染线程，无 `cpal::Stream` 线程限制）。
+/// 线程安全无锁连续插值时钟（音频回调锚定 + 单调时钟亚毫秒外推，60/120/144Hz 全程丝滑无抽搐）。
 #[derive(Clone)]
 pub struct AudioClock {
     shared: Arc<Mutex<PlaybackShared>>,
+    clock_epoch: Instant,
+    atomic_pos_bits: Arc<AtomicU64>,
+    atomic_anchor_nanos: Arc<AtomicU64>,
+    atomic_rate_bits: Arc<AtomicU64>,
+    atomic_dur_bits: Arc<AtomicU64>,
+    atomic_playing: Arc<AtomicBool>,
+    has_hw_stream: Arc<AtomicBool>,
 }
 
 impl AudioClock {
+    #[inline]
     pub fn position_sec(&self) -> f64 {
+        if self.has_hw_stream.load(Ordering::Relaxed) {
+            let playing = self.atomic_playing.load(Ordering::Acquire);
+            let anchor_ns = self.atomic_anchor_nanos.load(Ordering::Acquire);
+            let anchor_pos = f64::from_bits(self.atomic_pos_bits.load(Ordering::Acquire));
+            if !playing {
+                return anchor_pos;
+            }
+            let rate = f64::from_bits(self.atomic_rate_bits.load(Ordering::Relaxed));
+            let dur = f64::from_bits(self.atomic_dur_bits.load(Ordering::Relaxed));
+            let now_ns = self.clock_epoch.elapsed().as_nanos() as u64;
+            let dt = (now_ns.saturating_sub(anchor_ns) as f64 * 1e-9).clamp(0.0, 0.08);
+            let interp = anchor_pos + dt * rate;
+            return if dur > 0.0 {
+                interp.clamp(0.0, dur)
+            } else {
+                interp.max(0.0)
+            };
+        }
         let mut st = self.shared.lock();
         st.sync_virtual_clock();
         st.position_sec
     }
 
+    #[inline]
     pub fn is_playing(&self) -> bool {
-        let mut st = self.shared.lock();
-        st.sync_virtual_clock();
-        st.playing
+        self.atomic_playing.load(Ordering::Relaxed)
     }
 }
 
 /// 跨平台实时音频引擎句柄（线程安全，可与 UI / 渲染线程共享）。
 pub struct AudioEngine {
     shared: Arc<Mutex<PlaybackShared>>,
+    clock_epoch: Instant,
+    atomic_pos_bits: Arc<AtomicU64>,
+    atomic_anchor_nanos: Arc<AtomicU64>,
+    atomic_rate_bits: Arc<AtomicU64>,
+    atomic_dur_bits: Arc<AtomicU64>,
+    atomic_playing: Arc<AtomicBool>,
+    has_hw_stream: Arc<AtomicBool>,
     _stream: Option<cpal::Stream>,
 }
 
@@ -224,6 +282,13 @@ impl AudioEngine {
     pub fn new(sfx_dir: Option<&Path>) -> Self {
         let mut sample_rate = DEFAULT_SAMPLE_RATE;
         let mut hw_stream: Option<cpal::Stream> = None;
+        let clock_epoch = Instant::now();
+        let atomic_pos_bits = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
+        let atomic_anchor_nanos = Arc::new(AtomicU64::new(0));
+        let atomic_rate_bits = Arc::new(AtomicU64::new(1.0_f64.to_bits()));
+        let atomic_dur_bits = Arc::new(AtomicU64::new(10.0_f64.to_bits()));
+        let atomic_playing = Arc::new(AtomicBool::new(false));
+        let has_hw_stream = Arc::new(AtomicBool::new(false));
 
         let shared = Arc::new(Mutex::new(PlaybackShared {
             sample_rate,
@@ -238,7 +303,13 @@ impl AudioEngine {
             loop_range: None,
             settings: AudioSettings::default(),
             has_hw_stream: false,
-            last_virtual_tick: Instant::now(),
+            last_virtual_tick: clock_epoch,
+            clock_epoch,
+            atomic_pos_bits: Arc::clone(&atomic_pos_bits),
+            atomic_anchor_nanos: Arc::clone(&atomic_anchor_nanos),
+            atomic_rate_bits: Arc::clone(&atomic_rate_bits),
+            atomic_dur_bits: Arc::clone(&atomic_dur_bits),
+            atomic_playing: Arc::clone(&atomic_playing),
         }));
 
         if let Some(device) = cpal::default_host().default_output_device()
@@ -265,12 +336,20 @@ impl AudioEngine {
             ) && stream.play().is_ok()
             {
                 shared.lock().has_hw_stream = true;
+                has_hw_stream.store(true, Ordering::Relaxed);
                 hw_stream = Some(stream);
             }
         }
 
         Self {
             shared,
+            clock_epoch,
+            atomic_pos_bits,
+            atomic_anchor_nanos,
+            atomic_rate_bits,
+            atomic_dur_bits,
+            atomic_playing,
+            has_hw_stream,
             _stream: hw_stream,
         }
     }
@@ -278,6 +357,13 @@ impl AudioEngine {
     pub fn clock(&self) -> AudioClock {
         AudioClock {
             shared: Arc::clone(&self.shared),
+            clock_epoch: self.clock_epoch,
+            atomic_pos_bits: Arc::clone(&self.atomic_pos_bits),
+            atomic_anchor_nanos: Arc::clone(&self.atomic_anchor_nanos),
+            atomic_rate_bits: Arc::clone(&self.atomic_rate_bits),
+            atomic_dur_bits: Arc::clone(&self.atomic_dur_bits),
+            atomic_playing: Arc::clone(&self.atomic_playing),
+            has_hw_stream: Arc::clone(&self.has_hw_stream),
         }
     }
 
@@ -320,12 +406,14 @@ impl AudioEngine {
         st.reset_sfx_cursor();
         st.playing = true;
         st.last_virtual_tick = Instant::now();
+        st.publish_atomic();
     }
 
     pub fn pause(&self) {
         let mut st = self.shared.lock();
         st.sync_virtual_clock();
         st.playing = false;
+        st.publish_atomic();
     }
 
     pub fn toggle_play(&self) -> bool {
@@ -341,6 +429,7 @@ impl AudioEngine {
             st.playing = true;
             st.last_virtual_tick = Instant::now();
         }
+        st.publish_atomic();
         st.playing
     }
 
@@ -349,6 +438,7 @@ impl AudioEngine {
         st.playing = false;
         st.position_sec = st.loop_range.map(|(a, _)| a).unwrap_or(0.0);
         st.reset_sfx_cursor();
+        st.publish_atomic();
     }
 
     pub fn seek(&self, sec: f64) {
@@ -356,6 +446,7 @@ impl AudioEngine {
         st.position_sec = sec.clamp(0.0, st.duration_sec.max(0.0));
         st.last_virtual_tick = Instant::now();
         st.reset_sfx_cursor();
+        st.publish_atomic();
     }
 
     pub fn set_loop_range(&self, range: Option<(f64, f64)>) {
@@ -363,7 +454,9 @@ impl AudioEngine {
     }
 
     pub fn set_settings(&self, settings: AudioSettings) {
-        self.shared.lock().settings = settings;
+        let mut st = self.shared.lock();
+        st.settings = settings;
+        st.publish_atomic();
     }
 
     pub fn settings(&self) -> AudioSettings {

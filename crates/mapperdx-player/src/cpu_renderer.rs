@@ -31,7 +31,7 @@ impl CpuChartRenderer {
 
         let wf = w as f32;
         let hf = h as f32;
-        let radius_px = wf.min(hf) * 0.45 * scene.post_effects.zoom;
+        let radius_px = wf.min(hf) * 0.44 * scene.post_effects.zoom;
         let cx =
             wf * 0.5 + (scene.post_effects.move_xy[0] + scene.post_effects.shake_xy[0]) * radius_px;
         let cy =
