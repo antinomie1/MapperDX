@@ -39,7 +39,7 @@ pub fn compute_spectrogram(track: &AudioTrack, target_cols: u32, freq_bins: u32)
 
     // 混合为单声道做 FFT 与峰值统计
     let mut mono = Vec::with_capacity(total_frames);
-    for pair in track.samples.chunks_exact(2) {
+    for pair in track.samples.as_chunks::<2>().0 {
         mono.push(0.5 * (pair[0] + pair[1]));
     }
 
@@ -56,7 +56,7 @@ pub fn compute_spectrogram(track: &AudioTrack, target_cols: u32, freq_bins: u32)
     // 预计算对数频率映射（40Hz .. 16kHz）
     let sr = track.sample_rate as f32;
     let min_hz = 40.0_f32;
-    let max_hz = (sr * 0.45).min(16_000.0).max(1000.0);
+    let max_hz = (sr * 0.45).clamp(1000.0, 16_000.0);
     let log_ratio = (max_hz / min_hz).ln();
     let row_bin_ranges: Vec<(usize, usize)> = (0..height)
         .map(|row| {

@@ -326,29 +326,29 @@ fn build_pad_timelines(
     for (note_idx, &n) in notes.iter().enumerate() {
         match n.kind {
             NoteKind::Tap => {
-                if (1..=8).contains(&n.lane) {
-                    if let Some(pad) = PadId::new('A', n.lane) {
-                        timelines[pad.dense_index()].push(PadWindow {
-                            pad,
-                            start_sec: n.time_sec,
-                            end_sec: n.time_sec + rel,
-                            source_note_id: n.id,
-                            is_muri_conflict: false,
-                        });
-                    }
+                if (1..=8).contains(&n.lane)
+                    && let Some(pad) = PadId::new('A', n.lane)
+                {
+                    timelines[pad.dense_index()].push(PadWindow {
+                        pad,
+                        start_sec: n.time_sec,
+                        end_sec: n.time_sec + rel,
+                        source_note_id: n.id,
+                        is_muri_conflict: false,
+                    });
                 }
             }
             NoteKind::Hold => {
-                if (1..=8).contains(&n.lane) {
-                    if let Some(pad) = PadId::new('A', n.lane) {
-                        timelines[pad.dense_index()].push(PadWindow {
-                            pad,
-                            start_sec: n.time_sec,
-                            end_sec: n.time_sec + n.hold_sec.max(rel) + rel,
-                            source_note_id: n.id,
-                            is_muri_conflict: false,
-                        });
-                    }
+                if (1..=8).contains(&n.lane)
+                    && let Some(pad) = PadId::new('A', n.lane)
+                {
+                    timelines[pad.dense_index()].push(PadWindow {
+                        pad,
+                        start_sec: n.time_sec,
+                        end_sec: n.time_sec + n.hold_sec.max(rel) + rel,
+                        source_note_id: n.id,
+                        is_muri_conflict: false,
+                    });
                 }
             }
             NoteKind::Touch => {
@@ -375,16 +375,17 @@ fn build_pad_timelines(
             }
             NoteKind::Slide => {
                 // 有头 Slide 星星头本身按下对应 A 区
-                if !n.is_slide_no_head && (1..=8).contains(&n.lane) {
-                    if let Some(pad) = PadId::new('A', n.lane) {
-                        timelines[pad.dense_index()].push(PadWindow {
-                            pad,
-                            start_sec: n.time_sec,
-                            end_sec: n.time_sec + rel,
-                            source_note_id: n.id,
-                            is_muri_conflict: false,
-                        });
-                    }
+                if !n.is_slide_no_head
+                    && (1..=8).contains(&n.lane)
+                    && let Some(pad) = PadId::new('A', n.lane)
+                {
+                    timelines[pad.dense_index()].push(PadWindow {
+                        pad,
+                        start_sec: n.time_sec,
+                        end_sec: n.time_sec + rel,
+                        source_note_id: n.id,
+                        is_muri_conflict: false,
+                    });
                 }
 
                 // 沿每条 Slide 轨迹以 60Hz 步进采样手部扫过的触控区

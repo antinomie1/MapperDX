@@ -1334,26 +1334,25 @@ impl<'a> ParserContext<'a> {
         if self.options.enable_alpha
             && path_str.contains('K')
             && matches!(path_str.as_bytes().first(), Some(b'A' | b'B' | b'C' | b'P' | b'Q'))
+            && let Some(k_pos) = path_str.rfind('K')
         {
-            if let Some(k_pos) = path_str.rfind('K') {
-                let end_token = &path_str[k_pos + 1..];
-                if let Some((end_ep, _)) = parse_slide_endpoint(end_token, true) {
-                    return Some(SlideTrack {
-                        segments: vec![SlideSegment {
-                            shape: SlideShape::SlideCode {
-                                code: path_str[..=k_pos].to_owned(),
-                            },
-                            start: start_ep,
-                            end: end_ep,
-                        }],
-                        wait_sec,
-                        duration_sec,
-                        is_break,
-                        is_ex,
-                        is_mine,
-                        raw: branch.to_owned(),
-                    });
-                }
+            let end_token = &path_str[k_pos + 1..];
+            if let Some((end_ep, _)) = parse_slide_endpoint(end_token, true) {
+                return Some(SlideTrack {
+                    segments: vec![SlideSegment {
+                        shape: SlideShape::SlideCode {
+                            code: path_str[..=k_pos].to_owned(),
+                        },
+                        start: start_ep,
+                        end: end_ep,
+                    }],
+                    wait_sec,
+                    duration_sec,
+                    is_break,
+                    is_ex,
+                    is_mine,
+                    raw: branch.to_owned(),
+                });
             }
         }
 
@@ -1490,41 +1489,41 @@ impl<'a> ParserContext<'a> {
         let mut scan = 0usize;
         let bytes = branch.as_bytes();
         while scan < bytes.len() {
-            if bytes[scan] == b'[' {
-                if let Some(rel_rb) = branch[scan + 1..].find(']') {
-                    let rb = scan + 1 + rel_rb;
-                    let inner = &branch[scan + 1..rb];
-                    if let Some((w, d)) = parse_slide_duration(inner, bpm) {
-                        if !found_timing {
-                            wait_sec = w;
-                            found_timing = true;
-                        }
-                        total_dur += d;
-                    } else {
-                        self.diag(
-                            DiagnosticSeverity::Error,
-                            abs_start,
-                            abs_end,
-                            Some(time),
-                            format!("无效的 Slide 时长表达式: '[{inner}]'"),
-                        );
+            if bytes[scan] == b'['
+                && let Some(rel_rb) = branch[scan + 1..].find(']')
+            {
+                let rb = scan + 1 + rel_rb;
+                let inner = &branch[scan + 1..rb];
+                if let Some((w, d)) = parse_slide_duration(inner, bpm) {
+                    if !found_timing {
+                        wait_sec = w;
+                        found_timing = true;
                     }
-                    if first_bracket.is_none() {
-                        first_bracket = Some(scan);
-                    }
-                    scan = rb + 1;
-                    // 检查紧跟在 `]` 后的 `b`/`x`/`m`
-                    while scan < bytes.len() && matches!(bytes[scan], b'b' | b'x' | b'm') {
-                        match bytes[scan] {
-                            b'b' => is_break = true,
-                            b'x' => is_ex = true,
-                            b'm' => is_mine = true,
-                            _ => {}
-                        }
-                        scan += 1;
-                    }
-                    continue;
+                    total_dur += d;
+                } else {
+                    self.diag(
+                        DiagnosticSeverity::Error,
+                        abs_start,
+                        abs_end,
+                        Some(time),
+                        format!("无效的 Slide 时长表达式: '[{inner}]'"),
+                    );
                 }
+                if first_bracket.is_none() {
+                    first_bracket = Some(scan);
+                }
+                scan = rb + 1;
+                // 检查紧跟在 `]` 后的 `b`/`x`/`m`
+                while scan < bytes.len() && matches!(bytes[scan], b'b' | b'x' | b'm') {
+                    match bytes[scan] {
+                        b'b' => is_break = true,
+                        b'x' => is_ex = true,
+                        b'm' => is_mine = true,
+                        _ => {}
+                    }
+                    scan += 1;
+                }
+                continue;
             }
             scan += 1;
         }

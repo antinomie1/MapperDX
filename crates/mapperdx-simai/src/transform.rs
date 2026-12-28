@@ -227,11 +227,13 @@ pub fn strip_alpha_syntax(input: &str) -> String {
             continue;
         }
         // 皮肤覆盖 `~[...]`
-        if bytes[i] == b'~' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            if let Some(rel) = input[i + 2..].find(']') {
-                i += 2 + rel + 1;
-                continue;
-            }
+        if bytes[i] == b'~'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'['
+            && let Some(rel) = input[i + 2..].find(']')
+        {
+            i += 2 + rel + 1;
+            continue;
         }
 
         let ch = input[i..].chars().next().unwrap();

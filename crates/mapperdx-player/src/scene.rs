@@ -557,18 +557,16 @@ pub fn evaluate_scene(
                 };
                 let pos = Vec2::from_polar(rad, ang);
                 let base_r = 0.095 * scale_mul * (0.45 + 0.55 * appear as f32);
-                let col = note.alpha_visual.color.unwrap_or_else(|| {
-                    if note.is_mine {
-                        palette.mine_color
-                    } else if note.is_break {
-                        palette.tap_break
-                    } else if note.is_each {
-                        palette.tap_each
-                    } else if note.is_force_star {
-                        palette.star_normal
-                    } else {
-                        palette.tap_normal
-                    }
+                let col = note.alpha_visual.color.unwrap_or(if note.is_mine {
+                    palette.mine_color
+                } else if note.is_break {
+                    palette.tap_break
+                } else if note.is_each {
+                    palette.tap_each
+                } else if note.is_force_star {
+                    palette.star_normal
+                } else {
+                    palette.tap_normal
                 });
                 let col = [col[0], col[1], col[2], col[3] * appear as f32 * alpha_mul];
                 let flags = 1 | if note.is_ex { 2 } else { 0 };
@@ -625,16 +623,14 @@ pub fn evaluate_scene(
                 let mid_pos = Vec2::from_polar(mid_r, ang);
                 let appear = (head_prog / 0.22).clamp(0.0, 1.0) as f32;
 
-                let col = note.alpha_visual.color.unwrap_or_else(|| {
-                    if note.is_mine {
-                        palette.mine_color
-                    } else if note.is_break {
-                        palette.hold_break
-                    } else if note.is_each {
-                        palette.hold_each
-                    } else {
-                        palette.hold_normal
-                    }
+                let col = note.alpha_visual.color.unwrap_or(if note.is_mine {
+                    palette.mine_color
+                } else if note.is_break {
+                    palette.hold_break
+                } else if note.is_each {
+                    palette.hold_each
+                } else {
+                    palette.hold_normal
                 });
                 let col = [col[0], col[1], col[2], col[3] * appear * alpha_mul];
                 let flags = if note.is_ex { 2 } else { 0 };
@@ -676,16 +672,14 @@ pub fn evaluate_scene(
 
                 let approach_prog = (1.0 - dt_head / touch_approach).clamp(0.0, 1.0) as f32;
                 let base_r = 0.115 * scale_mul;
-                let col = note.alpha_visual.color.unwrap_or_else(|| {
-                    if note.is_mine {
-                        palette.mine_color
-                    } else if note.is_break {
-                        palette.touch_break
-                    } else if note.is_each {
-                        palette.touch_each
-                    } else {
-                        palette.touch_normal
-                    }
+                let col = note.alpha_visual.color.unwrap_or(if note.is_mine {
+                    palette.mine_color
+                } else if note.is_break {
+                    palette.touch_break
+                } else if note.is_each {
+                    palette.touch_each
+                } else {
+                    palette.touch_normal
                 });
                 let col = [col[0], col[1], col[2], col[3] * approach_prog.sqrt() * alpha_mul];
 
@@ -738,14 +732,12 @@ pub fn evaluate_scene(
                         button_angle_rad(note.lane)
                     };
                     let pos = Vec2::from_polar(rad, ang);
-                    let col = note.alpha_visual.color.unwrap_or_else(|| {
-                        if note.is_break {
-                            palette.star_break
-                        } else if note.is_each {
-                            palette.star_each
-                        } else {
-                            palette.star_normal
-                        }
+                    let col = note.alpha_visual.color.unwrap_or(if note.is_break {
+                        palette.star_break
+                    } else if note.is_each {
+                        palette.star_each
+                    } else {
+                        palette.star_normal
                     });
                     let base_r = 0.115 * scale_mul * (0.45 + 0.55 * appear);
                     let rot = if note.is_fake_rotate {
@@ -802,7 +794,7 @@ pub fn evaluate_scene(
                         1.0
                     };
 
-                    let track_col = note.alpha_visual.color.unwrap_or_else(|| {
+                    let track_col = note.alpha_visual.color.unwrap_or(
                         if track.is_mine || note.is_mine {
                             palette.mine_color
                         } else if track.is_break {
@@ -811,8 +803,8 @@ pub fn evaluate_scene(
                             palette.slide_each
                         } else {
                             palette.slide_normal
-                        }
-                    });
+                        },
+                    );
                     let track_col = [track_col[0], track_col[1], track_col[2], track_col[3] * fade_in * alpha_mul];
 
                     if let Some(paths) = tracks_paths.get(ti) {

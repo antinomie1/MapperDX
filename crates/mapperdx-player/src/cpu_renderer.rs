@@ -26,7 +26,7 @@ impl CpuChartRenderer {
             to_u8(scene.background_color[2]),
             255,
         ];
-        for px in dst.chunks_exact_mut(4) {
+        for px in dst.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&bg);
         }
 

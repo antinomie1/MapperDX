@@ -30,7 +30,9 @@ fn scene_evaluation_and_cpu_gpu_rendering() {
     cpu.render_to_rgba(256, 256, &scene, &mut rgba);
     assert_eq!(rgba.len(), 256 * 256 * 4);
     let non_bg_pixels = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[0] > 30 || px[1] > 30 || px[2] > 35)
         .count();
     assert!(non_bg_pixels > 200, "渲染帧应包含清晰可见的盘面与音符");

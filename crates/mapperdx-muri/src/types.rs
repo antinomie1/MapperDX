@@ -93,8 +93,10 @@ pub struct MuriReport {
 
 impl MuriReport {
     pub fn recompute_summary(&mut self) {
-        let mut s = MuriSummary::default();
-        s.total = self.diagnostics.len();
+        let mut s = MuriSummary {
+            total: self.diagnostics.len(),
+            ..Default::default()
+        };
         for d in &self.diagnostics {
             match d.level {
                 MuriAlertLevel::Muri => s.muri_count += 1,

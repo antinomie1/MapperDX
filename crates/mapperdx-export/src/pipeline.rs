@@ -319,7 +319,7 @@ fn run_single_encode_attempt(
             break;
         }
         written_frames += 1;
-        if written_frames == 1 || written_frames % 10 == 0 || written_frames == total_frames {
+        if written_frames == 1 || written_frames.is_multiple_of(10) || written_frames == total_frames {
             let elapsed = start_instant.elapsed().as_secs_f64().max(1e-4);
             on_progress(ExportProgress {
                 rendered_frames: written_frames,
