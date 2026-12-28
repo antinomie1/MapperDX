@@ -1,0 +1,13 @@
+[package]
+name = "mapperdx-simai"
+description = "高性能纯 Rust Simai 与 Alpha 扩展语法解析、几何轨迹与谱面分析核心库"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

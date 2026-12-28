@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mapperdx-simai",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/MapperDX/MapperDX"
+authors = ["MapperDX Contributors"]
+rust-version = "1.97"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3

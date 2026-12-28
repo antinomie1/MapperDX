@@ -1,0 +1,25 @@
+//! `mapperdx-simai`：纯 Rust、零 GUI 依赖的高性能 maimaiDX 谱面核心库。
+//!
+//! 提供：
+//! - 完整 `maidata.txt` 文档模型与序列化
+//! - 完整标准 Simai 语法解析（带精确行列源码定位与诊断）
+//! - 可开关的 Alpha 扩展语法解析（默认关闭，参考 MajdataViewAlpha 规范）
+//! - 33 触控区与全形态 Slide 轨迹几何求解（弧长均匀参数化）
+//! - 谱面物量统计、密度曲线与常用制谱变换（镜像、旋转、拍子整理、去特效）
+
+pub mod document;
+pub mod geometry;
+pub mod model;
+pub mod parser;
+pub mod stats;
+pub mod transform;
+
+pub use document::{Difficulty, MaidataDocument};
+pub use geometry::{PadId, Vec2, button_angle_rad, button_pos, pad_center, pad_radius};
+pub use model::*;
+pub use parser::{ParseOptions, ParseOutput, parse_chart};
+pub use stats::{ChartStats, DensityBucket, compute_stats};
+pub use transform::{
+    MirrorAxis, cursor_to_time, format_chart_beats, mirror_chart_text, rotate_chart_text,
+    strip_alpha_syntax, time_to_cursor,
+};
