@@ -1,0 +1,145 @@
+//! 现代化高可读性主题色板（参考 Catppuccin / Nord / Dracula / Tokyo Night 等 MIT 配色规范）。
+
+use nsh_core::prelude::Hsla;
+
+#[derive(Debug, Clone, Copy)]
+pub struct UiPalette {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub dark: bool,
+    pub bg_app: Hsla,
+    pub bg_panel: Hsla,
+    pub bg_elevated: Hsla,
+    pub bg_input: Hsla,
+    pub border: Hsla,
+    pub text: Hsla,
+    pub text_muted: Hsla,
+    pub accent: Hsla,
+    pub accent_fg: Hsla,
+    pub danger: Hsla,
+    pub warning: Hsla,
+    pub success: Hsla,
+}
+
+pub const THEME_IDS: &[(&str, &str)] = &[
+    ("dark", "深色 Dark"),
+    ("light", "浅色 Light"),
+    ("catppuccin_mocha", "Catppuccin Mocha"),
+    ("nord", "Nord"),
+    ("dracula", "Dracula"),
+    ("tokyo_night", "Tokyo Night"),
+];
+
+pub fn palette_by_id(id: &str) -> UiPalette {
+    match id {
+        "light" => UiPalette {
+            id: "light",
+            label: "浅色 Light",
+            dark: false,
+            bg_app: hex(0xF4F6F8),
+            bg_panel: hex(0xEBEFF3),
+            bg_elevated: hex(0xFFFFFF),
+            bg_input: hex(0xFFFFFF),
+            border: hex(0xC8D2DE),
+            text: hex(0x232C37),
+            text_muted: hex(0x5D6B7C),
+            accent: hex(0x297AA0),
+            accent_fg: hex(0xFFFFFF),
+            danger: hex(0xC62828),
+            warning: hex(0xB07B00),
+            success: hex(0x2E7D32),
+        },
+        "catppuccin_mocha" => UiPalette {
+            id: "catppuccin_mocha",
+            label: "Catppuccin Mocha",
+            dark: true,
+            bg_app: hex(0x1E1E2E),
+            bg_panel: hex(0x181825),
+            bg_elevated: hex(0x313244),
+            bg_input: hex(0x11111B),
+            border: hex(0x45475A),
+            text: hex(0xCDD6F4),
+            text_muted: hex(0xA6ADC8),
+            accent: hex(0x89B4FA),
+            accent_fg: hex(0x11111B),
+            danger: hex(0xF38BA8),
+            warning: hex(0xF9E2AF),
+            success: hex(0xA6E3A1),
+        },
+        "nord" => UiPalette {
+            id: "nord",
+            label: "Nord",
+            dark: true,
+            bg_app: hex(0x2E3440),
+            bg_panel: hex(0x272C36),
+            bg_elevated: hex(0x3B4252),
+            bg_input: hex(0x242933),
+            border: hex(0x4C566A),
+            text: hex(0xECEFF4),
+            text_muted: hex(0xD8DEE9),
+            accent: hex(0x88C0D0),
+            accent_fg: hex(0x1E232B),
+            danger: hex(0xBF616A),
+            warning: hex(0xEBCB8B),
+            success: hex(0xA3BE8C),
+        },
+        "dracula" => UiPalette {
+            id: "dracula",
+            label: "Dracula",
+            dark: true,
+            bg_app: hex(0x282A36),
+            bg_panel: hex(0x21222C),
+            bg_elevated: hex(0x343746),
+            bg_input: hex(0x191A21),
+            border: hex(0x44475A),
+            text: hex(0xF8F8F2),
+            text_muted: hex(0x9EA8C7),
+            accent: hex(0xBD93F9),
+            accent_fg: hex(0x191A21),
+            danger: hex(0xFF5555),
+            warning: hex(0xF1FA8C),
+            success: hex(0x50FA7B),
+        },
+        "tokyo_night" => UiPalette {
+            id: "tokyo_night",
+            label: "Tokyo Night",
+            dark: true,
+            bg_app: hex(0x1A1B26),
+            bg_panel: hex(0x16161E),
+            bg_elevated: hex(0x24283B),
+            bg_input: hex(0x13141C),
+            border: hex(0x3B4261),
+            text: hex(0xC0CAF5),
+            text_muted: hex(0x787C99),
+            accent: hex(0x7AA2F7),
+            accent_fg: hex(0x13141C),
+            danger: hex(0xF7768E),
+            warning: hex(0xE0AF68),
+            success: hex(0x9ECE6A),
+        },
+        _ => UiPalette {
+            id: "dark",
+            label: "深色 Dark",
+            dark: true,
+            bg_app: hex(0x121314),
+            bg_panel: hex(0x191A1B),
+            bg_elevated: hex(0x222426),
+            bg_input: hex(0x111214),
+            border: hex(0x2E3134),
+            text: hex(0xE8E8E8),
+            text_muted: hex(0xA6A9AC),
+            accent: hex(0x3696C8),
+            accent_fg: hex(0xFFFFFF),
+            danger: hex(0xE05252),
+            warning: hex(0xE2B149),
+            success: hex(0x56B870),
+        },
+    }
+}
+
+pub fn hex(rgb: u32) -> Hsla {
+    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb & 0xFF) as f32 / 255.0;
+    Hsla::from(nsh_core::Rgba { r, g, b, a: 1.0 })
+}

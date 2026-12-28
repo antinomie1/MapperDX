@@ -192,6 +192,26 @@ impl PlaybackShared {
     }
 }
 
+/// 线程安全只读播放时钟句柄（可自由跨线程传递到 GPU 渲染线程，无 `cpal::Stream` 线程限制）。
+#[derive(Clone)]
+pub struct AudioClock {
+    shared: Arc<Mutex<PlaybackShared>>,
+}
+
+impl AudioClock {
+    pub fn position_sec(&self) -> f64 {
+        let mut st = self.shared.lock();
+        st.sync_virtual_clock();
+        st.position_sec
+    }
+
+    pub fn is_playing(&self) -> bool {
+        let mut st = self.shared.lock();
+        st.sync_virtual_clock();
+        st.playing
+    }
+}
+
 /// 跨平台实时音频引擎句柄（线程安全，可与 UI / 渲染线程共享）。
 pub struct AudioEngine {
     shared: Arc<Mutex<PlaybackShared>>,
@@ -252,6 +272,12 @@ impl AudioEngine {
         Self {
             shared,
             _stream: hw_stream,
+        }
+    }
+
+    pub fn clock(&self) -> AudioClock {
+        AudioClock {
+            shared: Arc::clone(&self.shared),
         }
     }
 

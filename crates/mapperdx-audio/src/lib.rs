@@ -11,6 +11,6 @@ pub mod sfx;
 pub mod spectrogram;
 
 pub use decode::{AudioError, AudioTrack, decode_audio_file, write_wav_stereo_16};
-pub use playback::{AudioEngine, AudioSettings};
+pub use playback::{AudioClock, AudioEngine, AudioSettings};
 pub use sfx::{SfxBank, SfxEvent, SfxKind, build_sfx_events, mix_offline_pcm};
 pub use spectrogram::{SpectrogramData, compute_spectrogram};
