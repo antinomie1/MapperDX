@@ -1,5 +1,7 @@
-import { batch, host, signal } from "nsh";
+import { batch, host, platform, signal } from "nsh";
 import { FileDialog } from "nsh/desktop";
+
+export const isWeb = platform.os === "web";
 import { applyLocale, initI18n } from "./i18n";
 import { applyAppTheme } from "./theme";
 import type {
@@ -333,6 +335,10 @@ export async function bootStore(): Promise<void> {
     appendLog(ev as LogEntry);
   });
 
+  host.on("chart.reloaded", (ev: unknown) => {
+    applyInitPayload(ev as InitPayload);
+  });
+
   const init = (await host.call("app.init", {})) as InitPayload;
   applyInitPayload(init);
   if (init.settings.library_dir) {
@@ -591,6 +597,10 @@ export async function openChartPath(path: string): Promise<void> {
 }
 
 export async function openChartDialog(): Promise<void> {
+  if (isWeb) {
+    await host.call("web.pickAndOpenChart", {});
+    return;
+  }
   const path = await FileDialog.openFile({
     filters: [{ name: "Simai", extensions: ["txt", "simai"] }],
   });
@@ -598,11 +608,23 @@ export async function openChartDialog(): Promise<void> {
   await openChartPath(path);
 }
 
+export async function openFolderDialog(): Promise<void> {
+  if (isWeb) {
+    await host.call("web.pickAndOpenFolder", {});
+    return;
+  }
+  await pickLibraryDir();
+}
+
 export async function openAudioPath(path: string): Promise<void> {
   await host.call("file.openBgm", { path });
 }
 
 export async function openAudioDialog(): Promise<void> {
+  if (isWeb) {
+    await host.call("web.pickAndOpenAudio", {});
+    return;
+  }
   const path = await FileDialog.openFile({
     filters: [{ name: "Audio", extensions: ["mp3", "ogg", "wav", "flac"] }],
   });
@@ -615,6 +637,10 @@ export async function openCoverPath(path: string): Promise<void> {
 }
 
 export async function openCoverDialog(): Promise<void> {
+  if (isWeb) {
+    await host.call("web.pickAndOpenCover", {});
+    return;
+  }
   const path = await FileDialog.openFile({
     filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg"] }],
   });
@@ -623,6 +649,18 @@ export async function openCoverDialog(): Promise<void> {
 }
 
 export async function saveChartDialog(forceSaveAs = false): Promise<void> {
+  if (isWeb) {
+    const res = (await host.call("web.saveChart", {})) as {
+      dirty?: boolean;
+      log?: LogEntry;
+    };
+    batch(() => {
+      if (typeof res?.dirty === "boolean") dirty.set(res.dirty);
+      appendLog(res?.log);
+    });
+    showToast("maidata.txt");
+    return;
+  }
   let target = forceSaveAs ? null : maidataPath();
   if (!target) {
     target = await FileDialog.saveFile({
@@ -645,6 +683,12 @@ export async function saveChartDialog(forceSaveAs = false): Promise<void> {
 }
 
 export async function exportPlainDialog(): Promise<void> {
+  if (isWeb) {
+    const res = (await host.call("web.exportPlain", {})) as { log?: LogEntry };
+    appendLog(res?.log);
+    showToast("chart_plain.txt");
+    return;
+  }
   const path = await FileDialog.saveFile({
     fileName: "chart_plain.txt",
     filters: [{ name: "Text", extensions: ["txt"] }],
@@ -657,6 +701,17 @@ export async function exportPlainDialog(): Promise<void> {
 
 export async function packZipDialog(): Promise<void> {
   const base = (metadata().title.trim() || "chart").replace(/[\\/:*?"<>|]/g, "_");
+  if (isWeb) {
+    const res = (await host.call("web.packZip", { fileName: `${base}.zip` })) as {
+      ok?: boolean;
+      count?: number;
+      error?: string;
+      log?: LogEntry;
+    };
+    appendLog(res?.log);
+    showToast(res?.ok ? `${base}.zip (${res.count ?? 1})` : (res?.error ?? "Failed"));
+    return;
+  }
   const path = await FileDialog.saveFile({
     fileName: `${base}.zip`,
     filters: [{ name: "ZIP", extensions: ["zip"] }],
@@ -743,6 +798,15 @@ export async function exportCoverPngDialog(opts: {
   timeSec: number;
 }): Promise<void> {
   const base = (metadata().title.trim() || "cover").replace(/[\\/:*?"<>|]/g, "_");
+  if (isWeb) {
+    const res = (await host.call("web.exportCoverPng", {
+      fileName: `${base}_cover.png`,
+      ...opts,
+    })) as { ok?: boolean; error?: string; log?: LogEntry };
+    appendLog(res?.log);
+    showToast(res?.ok ? `${base}_cover.png` : (res?.error ?? "Failed"));
+    return;
+  }
   const path = await FileDialog.saveFile({
     fileName: `${base}_cover.png`,
     filters: [{ name: "PNG", extensions: ["png"] }],

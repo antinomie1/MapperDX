@@ -149,13 +149,21 @@ export function CenterWorkspace() {
                 class="flex-1 h-8 px-2.5 rounded-[6px] bg-background border border-input text-[13px] text-foreground focus:border-ring"
                 value={searchQuery()}
                 placeholder={t("editor.findPlaceholder")}
-                onChange={(v) => searchQuery.set(v)}
+                onChange={(v: unknown) =>
+                  searchQuery.set(
+                    typeof v === "string" ? v : ((v as { value?: string } | null)?.value ?? ""),
+                  )
+                }
               />
               <Input
                 class="flex-1 h-8 px-2.5 rounded-[6px] bg-background border border-input text-[13px] text-foreground focus:border-ring"
                 value={replaceQuery()}
                 placeholder={t("editor.replacePlaceholder")}
-                onChange={(v) => replaceQuery.set(v)}
+                onChange={(v: unknown) =>
+                  replaceQuery.set(
+                    typeof v === "string" ? v : ((v as { value?: string } | null)?.value ?? ""),
+                  )
+                }
               />
               <ActionButton
                 size="sm"
@@ -191,11 +199,19 @@ export function CenterWorkspace() {
               lineHeight={Math.round(settings().editor_font_size * 1.5)}
               search={searchProp()}
               diagnostics={editorDiags()}
-              onChange={(val) => {
-                void updateChartText(val);
+              onChange={(val: unknown) => {
+                const text =
+                  typeof val === "string"
+                    ? val
+                    : ((val as { value?: string } | null)?.value ?? "");
+                void updateChartText(text);
               }}
-              onSelectionChange={(selections) => {
-                if (selections && selections.length > 0) {
+              onSelectionChange={(ev: unknown) => {
+                const selections = Array.isArray(ev)
+                  ? ev
+                  : ((ev as { selections?: { head: { line: number; column: number } }[] } | null)
+                      ?.selections ?? []);
+                if (selections.length > 0) {
                   const head = selections[selections.length - 1].head;
                   void updateCursor(head.line, head.column);
                   const selText = editorApi?.selectedText() ?? "";

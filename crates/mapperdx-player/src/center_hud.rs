@@ -10,6 +10,7 @@
 //!   3. 主填充：Combo `#BA3E76` / DX Score `#3FB03F` / Achievement 标题 `#C89F6D` & 数值四档色
 //! - 位于 Layer 3（花火与 `outline.png` 之下），绝不遮挡音符与轨道！
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -48,23 +49,41 @@ pub struct CenterHudBitmap {
     pub height_logical: f32,
 }
 
-fn load_xiaolai_font_bytes() -> Option<&'static [u8]> {
-    static FONT_DATA: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    FONT_DATA
-        .get_or_init(|| {
-            let candidates = find_font_candidates();
-            for p in candidates {
-                if p.is_file()
-                    && let Ok(bytes) = std::fs::read(&p)
-                {
-                    return Some(bytes);
-                }
-            }
-            None
-        })
-        .as_deref()
+static REGISTERED_HUD_FONT: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// 注册内存中的 HUD / 字幕字体字节（专供 Web / WASM 在无文件系统环境下注入 `XiaolaiMono-Regular.subset.ttf`）。
+pub fn register_hud_font_bytes(bytes: Vec<u8>) {
+    let _ = REGISTERED_HUD_FONT.set(bytes);
 }
 
+fn load_xiaolai_font_bytes() -> Option<&'static [u8]> {
+    if let Some(bytes) = REGISTERED_HUD_FONT.get() {
+        return Some(bytes.as_slice());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static FONT_DATA: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        FONT_DATA
+            .get_or_init(|| {
+                let candidates = find_font_candidates();
+                for p in candidates {
+                    if p.is_file()
+                        && let Ok(bytes) = std::fs::read(&p)
+                    {
+                        return Some(bytes);
+                    }
+                }
+                None
+            })
+            .as_deref()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn find_font_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(exe) = std::env::current_exe()
@@ -352,32 +371,39 @@ pub struct CaptionBitmap {
 }
 
 fn load_caption_font_bytes() -> Option<&'static [u8]> {
-    static CAPTION_FONT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    CAPTION_FONT
-        .get_or_init(|| {
-            // 优先查找系统完整中文字体，回退至内置 XiaolaiMono 字体
-            let sys_candidates = [
-                "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
-                "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/System/Library/Fonts/PingFang.ttc",
-                "C:\\Windows\\Fonts\\msyhbd.ttc",
-                "C:\\Windows\\Fonts\\msyh.ttc",
-            ];
-            for p in sys_candidates {
-                let path = Path::new(p);
-                if path.is_file()
-                    && let Ok(bytes) = std::fs::read(path)
-                {
-                    return Some(bytes);
+    #[cfg(target_arch = "wasm32")]
+    {
+        load_xiaolai_font_bytes()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static CAPTION_FONT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        CAPTION_FONT
+            .get_or_init(|| {
+                // 优先查找系统完整中文字体，回退至内置 XiaolaiMono 字体
+                let sys_candidates = [
+                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+                    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                    "/System/Library/Fonts/PingFang.ttc",
+                    "C:\\Windows\\Fonts\\msyhbd.ttc",
+                    "C:\\Windows\\Fonts\\msyh.ttc",
+                ];
+                for p in sys_candidates {
+                    let path = Path::new(p);
+                    if path.is_file()
+                        && let Ok(bytes) = std::fs::read(path)
+                    {
+                        return Some(bytes);
+                    }
                 }
-            }
-            load_xiaolai_font_bytes().map(|b| b.to_vec())
-        })
-        .as_deref()
+                load_xiaolai_font_bytes().map(|b| b.to_vec())
+            })
+            .as_deref()
+    }
 }
 
 /// 光栅化 Alpha `<TEXT*(...)>` 多行字幕位图（支持阴影、自定义颜色与居中/左对齐）。

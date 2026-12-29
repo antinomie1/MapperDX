@@ -465,7 +465,11 @@ function LibrarySection() {
           class="h-9 px-2.5 rounded-[6px] bg-background border border-input text-[13px] text-foreground focus:border-ring"
           value={libraryQuery()}
           placeholder={t("library.searchPlaceholder")}
-          onChange={(v) => libraryQuery.set(v)}
+          onChange={(v: unknown) =>
+            libraryQuery.set(
+              typeof v === "string" ? v : ((v as { value?: string } | null)?.value ?? ""),
+            )
+          }
         />
       </If>
 

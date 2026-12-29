@@ -24,10 +24,15 @@ pub mod wgpu_renderer;
 pub use alpha_filter::{ActiveCaption, AlphaDisplayState, AlphaFilterFrame, AlphaFilterTimeline};
 pub use alpha_noise::{AlphaNoiseFrame, NoiseVertex};
 pub use alpha_visual::{AlphaScene, AlphaVisual};
+pub use center_hud::register_hud_font_bytes;
 pub use config::{CenterDisplayMode, FireworkStyle, JudgeLineStyle, PlayerConfig, SkinPreset};
 pub use cpu_renderer::CpuChartRenderer;
 pub use scene::{
     FrameScene, GameplayState, HudSnapshot, PreparedChart, SpriteDraw, SpriteEffect, evaluate_scene,
 };
-pub use skin::{BackgroundImage, SkinAtlas, SpriteId, load_rgba_image, save_rgba_png};
-pub use wgpu_renderer::{OffscreenGpuTarget, WgpuChartRenderer};
+pub use skin::{
+    BackgroundImage, SkinAtlas, SpriteId, decode_rgba_image, load_rgba_image, save_rgba_png,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use wgpu_renderer::OffscreenGpuTarget;
+pub use wgpu_renderer::WgpuChartRenderer;

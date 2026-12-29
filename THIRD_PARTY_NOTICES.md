@@ -2,7 +2,7 @@
 
 本文件汇总 MapperDX 所使用的开源组件、外部工具、字体、媒体资源及参考项目说明。
 
-MapperDX 自身源码遵循 [GNU 通用公共许可证第三版（GPLv3）](LICENSE) 发布；第三方组件、字体与媒体资源各自保留其原有许可条款。
+MapperDX（[https://github.com/antinomie1/MapperDX](https://github.com/antinomie1/MapperDX)，Copyright (C) 2026 antinomie1）自身源码遵循 [GNU 通用公共许可证第三版（GPLv3）](LICENSE) 发布；第三方组件、字体与媒体资源各自保留其原有许可条款。
 
 ## 直接依赖与外部工具
 

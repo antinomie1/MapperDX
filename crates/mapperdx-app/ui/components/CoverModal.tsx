@@ -41,16 +41,11 @@ export function CoverModal() {
     <If when={coverModalOpen()}>
       <ModalShell
         title={t("cover.title")}
-        width={540}
-        height={440}
+        width={560}
+        height={450}
         onClose={() => coverModalOpen.set(false)}
         footer={
           <>
-            <ActionButton
-              variant="ghost"
-              label={t("settings.close")}
-              onPress={() => coverModalOpen.set(false)}
-            />
             <ActionButton
               variant="primary"
               icon="image"
@@ -63,6 +58,11 @@ export function CoverModal() {
                   timeSec: effectiveTime(),
                 });
               }}
+            />
+            <ActionButton
+              variant="secondary"
+              label={t("settings.close")}
+              onPress={() => coverModalOpen.set(false)}
             />
           </>
         }

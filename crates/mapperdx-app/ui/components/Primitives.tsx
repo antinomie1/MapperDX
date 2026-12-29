@@ -22,7 +22,7 @@ export function ActionButton(props: ActionButtonProps) {
   const isSm = () => props.size === "sm";
 
   const cls = () => {
-    const dim = isSm() ? "h-8 px-3 gap-1.5" : "h-9 px-3.5 gap-2";
+    const dim = isSm() ? "h-8 px-2.5 gap-1.5" : "h-9 px-3.5 gap-2";
     const v = variant();
     let tone =
       "bg-secondary text-secondary-foreground border border-border hover:bg-accent active:opacity-85";
@@ -319,7 +319,11 @@ export function FieldRow(props: FieldRowProps) {
         class="h-9 px-2.5 rounded-[6px] bg-background border border-input text-[14px] text-foreground focus:border-ring"
         value={props.value}
         placeholder={props.placeholder ?? ""}
-        onChange={props.onChange}
+        onChange={(v: unknown) =>
+          props.onChange(
+            typeof v === "string" ? v : ((v as { value?: string } | null)?.value ?? ""),
+          )
+        }
       />
     </View>
   );
@@ -347,7 +351,11 @@ export function SwitchRow(props: SwitchRowProps) {
       <Switch
         checked={props.checked}
         disabled={props.disabled ?? false}
-        onChange={props.onChange}
+        onChange={(v: unknown) =>
+          props.onChange(
+            typeof v === "boolean" ? v : Boolean((v as { checked?: boolean } | null)?.checked),
+          )
+        }
         trackClass="w-10 h-5 rounded-full bg-input border border-border p-0.5 checked:bg-primary checked:border-primary transition-colors disabled:opacity-40"
         thumbClass="size-4 rounded-full bg-background checked:bg-primary-foreground checked:translate-x-5 transition-transform"
       />
@@ -506,7 +514,7 @@ export function ModalShell(props: ModalShellProps) {
           width: props.width ?? 640,
           height: props.height ?? 600,
           maxWidth: "94%",
-          maxHeight: "90%",
+          maxHeight: "94%",
         }}
       >
         <View class="h-12 px-4 flex-row items-center justify-between border-b border-border bg-card">

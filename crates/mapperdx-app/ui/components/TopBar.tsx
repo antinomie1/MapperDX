@@ -11,11 +11,13 @@ import {
   exportPlainDialog,
   exportWavDialog,
   findOpen,
+  isWeb,
   metadata,
   newProject,
   openAudioDialog,
   openChartDialog,
   openCoverDialog,
+  openFolderDialog,
   packZipDialog,
   patchSettings,
   runMuriCheck,
@@ -31,10 +33,11 @@ import {
   toggleLayoutSwap,
   togglePlay,
 } from "../store";
-import { IconButton } from "./Primitives";
+import { ActionButton, IconButton } from "./Primitives";
 
 export function useApplicationMenu(): void {
   effect(() => {
+    if (isWeb) return;
     const cfg = settings();
     const alpha = cfg.enable_alpha_syntax;
     const theme = cfg.theme_id;
@@ -196,16 +199,45 @@ export function TopBar() {
 
   return (
     <View class="h-11 px-3 flex-row items-center justify-between border-b border-border bg-card">
-      {/* 左侧主菜单栏 */}
+      {/* 左侧主菜单栏（桌面端原生菜单；Web 端精简工具栏） */}
       <View class="flex-row items-center gap-1 min-w-0">
-        <MenuBar
-          titleClass="h-8 px-2.5 rounded-[6px] text-[14px] font-medium text-foreground hover:bg-accent aria-expanded:bg-accent transition-colors flex-row items-center justify-center"
-          popupClass="min-w-52 py-1.5 rounded-[8px] bg-popover border border-border"
-          itemClass="h-8 px-2.5 mx-1.5 rounded-[6px] text-[13px] text-foreground hover:bg-accent focus:bg-accent disabled:opacity-40 flex-row items-center justify-start text-left"
-          shortcutClass="text-[12px] font-mono text-muted-foreground pl-5"
-          checkClass="w-4 text-[13px]"
-          separatorClass="my-1.5 h-px bg-border"
-        />
+        <If
+          when={!isWeb}
+          else={
+            <>
+              <ActionButton
+                size="sm"
+                variant="ghost"
+                icon="folder"
+                label={t("project.openChart")}
+                onPress={() => { void openFolderDialog(); }}
+              />
+              <ActionButton
+                size="sm"
+                variant="ghost"
+                icon="save"
+                label={t("project.save")}
+                onPress={() => { void saveChartDialog(false); }}
+              />
+              <ActionButton
+                size="sm"
+                variant="ghost"
+                icon="zip"
+                label={t("project.packZip")}
+                onPress={() => { void packZipDialog(); }}
+              />
+            </>
+          }
+        >
+          <MenuBar
+            titleClass="h-8 px-2.5 rounded-[6px] text-[14px] font-medium text-foreground hover:bg-accent aria-expanded:bg-accent transition-colors flex-row items-center justify-center"
+            popupClass="min-w-52 py-1.5 rounded-[8px] bg-popover border border-border"
+            itemClass="h-8 px-2.5 mx-1.5 rounded-[6px] text-[13px] text-foreground hover:bg-accent focus:bg-accent disabled:opacity-40 flex-row items-center justify-start text-left"
+            shortcutClass="text-[12px] font-mono text-muted-foreground pl-5"
+            checkClass="w-4 text-[13px]"
+            separatorClass="my-1.5 h-px bg-border"
+          />
+        </If>
       </View>
 
       {/* 中间曲目与难度标识（无胶囊滥用、无彩色圆点） */}

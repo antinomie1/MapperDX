@@ -1,4 +1,4 @@
-import { Canvas, computed, gpuView, Scroll, signal, Text, View } from "nsh";
+import { Canvas, computed, gpuView, nativeComponent, Scroll, signal, Text, View } from "nsh";
 import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { t } from "../i18n";
 import {
@@ -6,6 +6,7 @@ import {
   formatTimecode,
   inspectorTab,
   isPlaying,
+  isWeb,
   jumpToLineAndTime,
   muriReport,
   patchSettings,
@@ -31,7 +32,9 @@ import {
   ToggleButton,
 } from "./Primitives";
 
-const ChartPlayer = gpuView("mapperdx/player", { props: [] });
+const ChartPlayer = isWeb
+  ? nativeComponent("mapperdx/player", { props: [] })
+  : gpuView("mapperdx/player", { props: [] });
 
 const RATES = [0.5, 0.75, 1.0, 1.25, 1.5];
 const SPEEDS = [5.5, 6.5, 7.5, 8.5, 9.5];

@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MapperDX Web Player</title>
+  <style>
+    :root {
+      --bg: #121214;
+      --card: #18181b;
+      --control: #222226;
+      --hover: #2a2a30;
+      --border: #28282e;
+      --input: #36363e;
+      --text: #ececef;
+      --muted: #91919b;
+      --primary: #ececef;
+      --primary-ink: #141416;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Noto Sans CJK SC", "Noto Sans SC", Inter, system-ui, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .shell {
+      width: min(720px, 100%);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      min-width: 0;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .meta {
+      font-size: 12px;
+      color: var(--muted);
+      font-family: "Noto Sans Mono CJK SC", "JetBrains Mono", monospace;
+    }
+    .file-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .stage-wrap {
+      padding: 12px;
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .stage {
+      width: min(580px, 100%, calc(100vh - 230px));
+      aspect-ratio: 1 / 1;
+      background: #000;
+      border: 1px solid var(--border);
+      position: relative;
+      overflow: hidden;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .drop-hint {
+      position: absolute;
+      inset: 0;
+      background: rgba(18, 18, 20, 0.82);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      font-size: 14px;
+      color: var(--text);
+      pointer-events: none;
+    }
+    .stage.dragover .drop-hint { display: flex; }
+    .controls {
+      padding: 10px 14px 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .scrubber-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    input[type="range"] {
+      flex: 1;
+      accent-color: #d4d4da;
+      height: 4px;
+      cursor: pointer;
+      outline: none;
+    }
+    input[type="range"]:focus-visible,
+    button:focus-visible,
+    select:focus-visible {
+      outline: 1px solid #71717a;
+      outline-offset: 2px;
+    }
+    .timecode {
+      font-size: 12px;
+      font-family: "Noto Sans Mono CJK SC", "JetBrains Mono", monospace;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
+      min-width: 122px;
+      text-align: right;
+    }
+    .timecode strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+    .bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .group {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    button, select, label.btn {
+      height: 32px;
+      padding: 0 11px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--control);
+      color: var(--text);
+      font-size: 13px;
+      font-family: inherit;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      user-select: none;
+    }
+    button:hover, select:hover, label.btn:hover { background: var(--hover); }
+    button.primary {
+      background: var(--primary);
+      color: var(--primary-ink);
+      border-color: var(--primary);
+      font-weight: 600;
+    }
+    button.primary:hover { opacity: 0.9; }
+    button.active {
+      background: rgba(236, 236, 239, 0.12);
+      border-color: rgba(236, 236, 239, 0.34);
+      font-weight: 600;
+    }
+    input[type="file"] { display: none; }
+    .status {
+      font-size: 12px;
+      color: var(--muted);
+      padding-top: 2px;
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="title-group">
+        <span class="title" id="songTitle">未加载谱面</span>
+        <span class="meta" id="songMeta">拖入整个谱面目录或点击打开目录，自动匹配谱面/音频/封面</span>
+      </div>
+      <div class="file-actions">
+        <label class="btn">打开目录<input id="fileDir" type="file" webkitdirectory multiple /></label>
+        <label class="btn">谱面<input id="fileChart" type="file" accept=".txt,.simai" /></label>
+        <label class="btn">音频<input id="fileAudio" type="file" accept="audio/*" /></label>
+        <label class="btn">封面<input id="fileCover" type="file" accept="image/*" /></label>
+      </div>
+    </header>
+
+    <section class="stage-wrap">
+      <div class="stage" id="stage">
+        <canvas id="canvas"></canvas>
+        <div class="drop-hint">松开以自动加载谱面目录（maidata / 音频 / 封面 / 自定义贴图）</div>
+      </div>
+    </section>
+
+    <section class="controls">
+      <div class="scrubber-row">
+        <input id="scrubber" type="range" min="0" max="4" step="0.01" value="0" />
+        <div class="timecode"><strong id="timeCur">00:00.00</strong> / <span id="timeDur">00:04.00</span></div>
+      </div>
+
+      <div class="bar">
+        <div class="group">
+          <button id="btnPlay" class="primary">播放</button>
+          <button id="btnStop">停止</button>
+          <select id="selDiff" title="难度">
+            <option value="5">MASTER</option>
+          </select>
+        </div>
+
+        <div class="group">
+          <button id="btnRate">倍速 1.00x</button>
+          <button id="btnSpeed">流速 7.5</button>
+          <button id="btnSkin">皮肤 DX</button>
+          <button id="btnCenter">中央 关</button>
+          <button id="btnGrid">网格</button>
+          <button id="btnSfx" class="active">音效</button>
+          <button id="btnAlpha">Alpha</button>
+        </div>
+      </div>
+
+      <div class="status" id="statusText">正在初始化 WebGPU / WebGL2 与皮肤资源...</div>
+    </section>
+  </main>
+
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

@@ -1,4 +1,6 @@
 /target
+/examples/web-player/pkg
+/examples/web-editor/dist
 Cargo.lock
 *.mp4
 *.mkv

@@ -574,7 +574,339 @@ fn tint_and_premultiply(mut raw: Vec<u8>, tint: Option<[f32; 3]>) -> Vec<u8> {
     raw
 }
 
+const SD_OVERRIDE_FILES: &[&str] = &[
+    "hold.png",
+    "hold_break.png",
+    "hold_break_on.png",
+    "hold_each.png",
+    "hold_each_on.png",
+    "hold_ex.png",
+    "hold_off.png",
+    "hold_on.png",
+    "just_str_l.png",
+    "just_str_r.png",
+    "slide.png",
+    "slide_break.png",
+    "slide_each.png",
+    "star.png",
+    "star_break.png",
+    "star_break_double.png",
+    "star_double.png",
+    "star_each.png",
+    "star_each_double.png",
+    "star_ex.png",
+    "star_ex_double.png",
+    "tap.png",
+    "tap_break.png",
+    "tap_each.png",
+    "tap_ex.png",
+];
+
+type DecodedSprite = (SpriteId, u32, u32, f32, f32, Vec<u8>);
+
+fn decode_sprite_image(
+    sprite: SpriteId,
+    bucket: &str,
+    img: image::DynamicImage,
+) -> DecodedSprite {
+    let (rgba, src_w, src_h) = if sprite.crop_opaque_bounds() {
+        let r = img.to_rgba8();
+        let (cropped, cw, ch) = crop_non_transparent(&r);
+        (cropped, cw as f32, ch as f32)
+    } else {
+        let (ow, oh) = img.dimensions();
+        let (eff_w, eff_h) = if bucket == "noteguide" {
+            (
+                (ow as f32 * 0.5).round().max(1.0),
+                (oh as f32 * 0.5).round().max(1.0),
+            )
+        } else {
+            (ow as f32, oh as f32)
+        };
+        let packed_img = if let Some(max_d) = sprite.max_pack_dim() {
+            if ow > max_d || oh > max_d {
+                img.resize(max_d, max_d, FilterType::Triangle).to_rgba8()
+            } else {
+                img.to_rgba8()
+            }
+        } else if bucket == "noteguide" && (ow != eff_w as u32 || oh != eff_h as u32) {
+            img.resize_exact(eff_w as u32, eff_h as u32, FilterType::Triangle)
+                .to_rgba8()
+        } else {
+            img.to_rgba8()
+        };
+        (packed_img, eff_w, eff_h)
+    };
+    let (pw, ph) = rgba.dimensions();
+    let premul = tint_and_premultiply(rgba.into_raw(), sprite.pre_tint());
+    (sprite, pw, ph, src_w, src_h, premul)
+}
+
+fn decode_firework_color_ball(img: image::DynamicImage) -> BackgroundImage {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut raw = rgba.into_raw();
+    for px in raw.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    BackgroundImage {
+        width: w,
+        height: h,
+        rgba: raw,
+    }
+}
+
+fn decode_premul_bg(img: image::DynamicImage) -> BackgroundImage {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    BackgroundImage {
+        width: w,
+        height: h,
+        rgba: tint_and_premultiply(rgba.into_raw(), None),
+    }
+}
+
+fn pack_atlas(
+    skin_key: String,
+    mut decoded: Vec<DecodedSprite>,
+    firework_color_ball: Option<BackgroundImage>,
+    standard_firework: Option<StandardFireworkTextures>,
+) -> SkinAtlas {
+    decoded.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+
+    // 两阶段紧致打包：先计算最小包围宽高（优先 2048 宽，超出则 4096 宽），大幅缩减内存与 Mipmap 生成耗时
+    let pad = 8u32;
+    type ShelfLayout = (u32, Vec<(usize, u32, u32)>);
+    let compute_layout = |try_w: u32| -> Option<ShelfLayout> {
+        let mut cx = 12u32;
+        let mut cy = 8u32;
+        let mut sh = 8u32;
+        let mut placed = Vec::with_capacity(decoded.len());
+        for (idx, (_, sw, h, _, _, _)) in decoded.iter().enumerate() {
+            if cx + *sw + pad > try_w {
+                cx = pad;
+                cy += sh + pad;
+                sh = 0;
+            }
+            if cy + *h + pad > ATLAS_H {
+                return None;
+            }
+            placed.push((idx, cx, cy));
+            cx += *sw + pad;
+            sh = sh.max(*h);
+        }
+        let used_h = (cy + sh + pad).next_power_of_two().clamp(512, ATLAS_H);
+        Some((used_h, placed))
+    };
+
+    let (atlas_w, atlas_h, placements) = if let Some((h, p)) = compute_layout(2048) {
+        (2048u32, h, p)
+    } else if let Some((h, p)) = compute_layout(ATLAS_W) {
+        (ATLAS_W, h, p)
+    } else {
+        let mut cx = 12u32;
+        let mut cy = 8u32;
+        let mut sh = 8u32;
+        let mut placed = Vec::with_capacity(decoded.len());
+        for (idx, (sprite, sw, h, _, _, _)) in decoded.iter().enumerate() {
+            if cx + *sw + pad > ATLAS_W {
+                cx = pad;
+                cy += sh + pad;
+                sh = 0;
+            }
+            if cy + *h + pad > ATLAS_H {
+                log::warn!("皮肤图集空间不足，跳过精灵 {:?}", sprite);
+                continue;
+            }
+            placed.push((idx, cx, cy));
+            cx += *sw + pad;
+            sh = sh.max(*h);
+        }
+        (ATLAS_W, ATLAS_H, placed)
+    };
+
+    let mut pixels = vec![0u8; (atlas_w * atlas_h * 4) as usize];
+    let mut entries = vec![AtlasEntry::default(); SpriteId::COUNT];
+
+    // 左上角放置 4×4 纯白像素块
+    for y in 2..6 {
+        for x in 2..6 {
+            let off = ((y * atlas_w + x) * 4) as usize;
+            pixels[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    entries[SpriteId::WhitePixel.index()] = AtlasEntry {
+        u0: 3.0 / atlas_w as f32,
+        v0: 3.0 / atlas_h as f32,
+        u1: 5.0 / atlas_w as f32,
+        v1: 5.0 / atlas_h as f32,
+        width: 2,
+        height: 2,
+        source_width: 2.0,
+        source_height: 2.0,
+        loaded: true,
+    };
+
+    let mut loaded_sprites = 0usize;
+    for (idx, cur_x, cur_y) in placements {
+        let (sprite, sw, sh, src_w, src_h, ref raw) = decoded[idx];
+        for row in 0..sh {
+            let src_off = (row * sw * 4) as usize;
+            let dst_off = (((cur_y + row) * atlas_w + cur_x) * 4) as usize;
+            pixels[dst_off..dst_off + (sw * 4) as usize]
+                .copy_from_slice(&raw[src_off..src_off + (sw * 4) as usize]);
+        }
+        let copy_px = |pixels: &mut [u8], sx: u32, sy: u32, dx: u32, dy: u32| {
+            let s = ((sy * atlas_w + sx) * 4) as usize;
+            let d = ((dy * atlas_w + dx) * 4) as usize;
+            let px = [pixels[s], pixels[s + 1], pixels[s + 2], pixels[s + 3]];
+            pixels[d..d + 4].copy_from_slice(&px);
+        };
+        for b in 1..=2u32 {
+            for x in 0..sw {
+                copy_px(&mut pixels, cur_x + x, cur_y, cur_x + x, cur_y - b);
+                copy_px(&mut pixels, cur_x + x, cur_y + sh - 1, cur_x + x, cur_y + sh - 1 + b);
+            }
+            for y in 0..sh {
+                copy_px(&mut pixels, cur_x, cur_y + y, cur_x - b, cur_y + y);
+                copy_px(&mut pixels, cur_x + sw - 1, cur_y + y, cur_x + sw - 1 + b, cur_y + y);
+            }
+            for bx in 1..=2u32 {
+                copy_px(&mut pixels, cur_x, cur_y, cur_x - bx, cur_y - b);
+                copy_px(&mut pixels, cur_x + sw - 1, cur_y, cur_x + sw - 1 + bx, cur_y - b);
+                copy_px(&mut pixels, cur_x, cur_y + sh - 1, cur_x - bx, cur_y + sh - 1 + b);
+                copy_px(
+                    &mut pixels,
+                    cur_x + sw - 1,
+                    cur_y + sh - 1,
+                    cur_x + sw - 1 + bx,
+                    cur_y + sh - 1 + b,
+                );
+            }
+        }
+        entries[sprite.index()] = AtlasEntry {
+            u0: cur_x as f32 / atlas_w as f32,
+            v0: cur_y as f32 / atlas_h as f32,
+            u1: (cur_x + sw) as f32 / atlas_w as f32,
+            v1: (cur_y + sh) as f32 / atlas_h as f32,
+            width: sw,
+            height: sh,
+            source_width: src_w,
+            source_height: src_h,
+            loaded: true,
+        };
+        loaded_sprites += 1;
+    }
+
+    SkinAtlas {
+        width: atlas_w,
+        height: atlas_h,
+        pixels,
+        entries,
+        loaded_sprites,
+        skin_key,
+        firework_color_ball,
+        standard_firework,
+    }
+}
+
 impl SkinAtlas {
+    /// 返回指定皮肤预设在 `assets/` 下的完整相对资源清单（专供 Web / WASM 按需 `fetch` 使用，零 404）。
+    pub fn required_asset_paths(preset: SkinPreset) -> Vec<String> {
+        let mut paths = Vec::new();
+        let mut push_unique = |p: String| {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        };
+        for sprite in SpriteId::all_packable() {
+            let Some((bucket, fname)) = sprite.source_spec() else {
+                continue;
+            };
+            let rel = match bucket {
+                "skin" => {
+                    if preset == SkinPreset::Sd && SD_OVERRIDE_FILES.contains(&fname.as_str()) {
+                        format!("skin/sd/{fname}")
+                    } else {
+                        format!("skin/dx/{fname}")
+                    }
+                }
+                _ => format!("{bucket}/{fname}"),
+            };
+            push_unique(rel);
+        }
+        for fw in [
+            "fireworks/color_ball.png",
+            "fireworks/standard/star.png",
+            "fireworks/standard/rays.png",
+            "fireworks/standard/ring_mask.png",
+            "fireworks/standard/ring_color.png",
+        ] {
+            push_unique(fw.to_owned());
+        }
+        paths
+    }
+
+    /// 从内存中的编码 PNG 字节映射构建皮肤图集（键为相对 `assets/` 路径，如 `skin/dx/tap.png`，支持 WASM 无文件系统环境）。
+    pub fn from_memory(preset: SkinPreset, assets: &HashMap<String, Vec<u8>>) -> Self {
+        let preset_name = match preset {
+            SkinPreset::Dx => "dx",
+            SkinPreset::Sd => "sd",
+        };
+        let skin_key = format!("{preset_name}:memory");
+
+        let find_bytes = |bucket: &str, fname: &str| -> Option<&[u8]> {
+            match bucket {
+                "skin" => {
+                    if preset == SkinPreset::Sd
+                        && let Some(b) = assets.get(&format!("skin/sd/{fname}"))
+                    {
+                        return Some(b.as_slice());
+                    }
+                    assets.get(&format!("skin/dx/{fname}")).map(Vec::as_slice)
+                }
+                _ => assets
+                    .get(&format!("{bucket}/{fname}"))
+                    .map(Vec::as_slice),
+            }
+        };
+
+        let mut decoded = Vec::new();
+        for sprite in SpriteId::all_packable() {
+            let Some((bucket, fname)) = sprite.source_spec() else {
+                continue;
+            };
+            let Some(bytes) = find_bytes(bucket, &fname) else {
+                continue;
+            };
+            if let Ok(img) = image::load_from_memory(bytes) {
+                decoded.push(decode_sprite_image(sprite, bucket, img));
+            }
+        }
+
+        let firework_color_ball = assets
+            .get("fireworks/color_ball.png")
+            .and_then(|b| image::load_from_memory(b).ok())
+            .map(decode_firework_color_ball);
+
+        let load_fw = |rel: &str| {
+            assets
+                .get(rel)
+                .and_then(|b| image::load_from_memory(b).ok())
+                .map(decode_premul_bg)
+        };
+        let standard_firework = (|| {
+            Some(StandardFireworkTextures {
+                star: load_fw("fireworks/standard/star.png")?,
+                rays: load_fw("fireworks/standard/rays.png")?,
+                ring_mask: load_fw("fireworks/standard/ring_mask.png")?,
+                ring_color: load_fw("fireworks/standard/ring_color.png")?,
+            })
+        })();
+
+        pack_atlas(skin_key, decoded, firework_color_ball, standard_firework)
+    }
+
     /// 加载并按 `skin_key` 进程级缓存皮肤图集，避免重复解码与重复打包。
     pub fn load_cached(preset: SkinPreset, custom_dir: Option<&Path>) -> Arc<Self> {
         static CACHE: OnceLock<Mutex<HashMap<String, Arc<SkinAtlas>>>> = OnceLock::new();
@@ -675,13 +1007,13 @@ impl SkinAtlas {
             })
             .collect();
 
-        // 并行解码 PNG 显著降低冷启动延迟（无额外 crate，纯 std::thread::scope）
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 8);
-        let chunk_size = jobs.len().div_ceil(threads).max(1);
-        let mut decoded: Vec<(SpriteId, u32, u32, f32, f32, Vec<u8>)> =
+        #[cfg(not(target_arch = "wasm32"))]
+        let decoded: Vec<DecodedSprite> = {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8);
+            let chunk_size = jobs.len().div_ceil(threads).max(1);
             std::thread::scope(|scope| {
                 let handles: Vec<_> = jobs
                     .chunks(chunk_size)
@@ -689,48 +1021,9 @@ impl SkinAtlas {
                         scope.spawn(move || {
                             let mut part = Vec::with_capacity(chunk.len());
                             for (sprite, bucket, path) in chunk {
-                                let Ok(img) = image::open(path) else {
-                                    continue;
-                                };
-                                let (rgba, src_w, src_h) = if sprite.crop_opaque_bounds() {
-                                    let r = img.to_rgba8();
-                                    let (cropped, cw, ch) = crop_non_transparent(&r);
-                                    (cropped, cw as f32, ch as f32)
-                                } else {
-                                    let (ow, oh) = img.dimensions();
-                                    let (eff_w, eff_h) = if *bucket == "noteguide" {
-                                        (
-                                            (ow as f32 * 0.5).round().max(1.0),
-                                            (oh as f32 * 0.5).round().max(1.0),
-                                        )
-                                    } else {
-                                        (ow as f32, oh as f32)
-                                    };
-                                    let packed_img = if let Some(max_d) = sprite.max_pack_dim() {
-                                        if ow > max_d || oh > max_d {
-                                            img.resize(max_d, max_d, FilterType::Triangle)
-                                                .to_rgba8()
-                                        } else {
-                                            img.to_rgba8()
-                                        }
-                                    } else if *bucket == "noteguide"
-                                        && (ow != eff_w as u32 || oh != eff_h as u32)
-                                    {
-                                        img.resize_exact(
-                                            eff_w as u32,
-                                            eff_h as u32,
-                                            FilterType::Triangle,
-                                        )
-                                        .to_rgba8()
-                                    } else {
-                                        img.to_rgba8()
-                                    };
-                                    (packed_img, eff_w, eff_h)
-                                };
-                                let (pw, ph) = rgba.dimensions();
-                                let premul =
-                                    tint_and_premultiply(rgba.into_raw(), sprite.pre_tint());
-                                part.push((*sprite, pw, ph, src_w, src_h, premul));
+                                if let Ok(img) = image::open(path) {
+                                    part.push(decode_sprite_image(*sprite, bucket, img));
+                                }
                             }
                             part
                         })
@@ -743,161 +1036,31 @@ impl SkinAtlas {
                     }
                 }
                 all
-            });
-        decoded.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
-
-        // 两阶段紧致打包：先计算最小包围宽高（优先 2048 宽，超出则 4096 宽），大幅缩减内存与 Mipmap 生成耗时
-        let pad = 8u32;
-        type ShelfLayout = (u32, Vec<(usize, u32, u32)>);
-        let compute_layout = |try_w: u32| -> Option<ShelfLayout> {
-            let mut cx = 12u32;
-            let mut cy = 8u32;
-            let mut sh = 8u32;
-            let mut placed = Vec::with_capacity(decoded.len());
-            for (idx, (_, sw, h, _, _, _)) in decoded.iter().enumerate() {
-                if cx + *sw + pad > try_w {
-                    cx = pad;
-                    cy += sh + pad;
-                    sh = 0;
-                }
-                if cy + *h + pad > ATLAS_H {
-                    return None;
-                }
-                placed.push((idx, cx, cy));
-                cx += *sw + pad;
-                sh = sh.max(*h);
-            }
-            let used_h = (cy + sh + pad).next_power_of_two().clamp(512, ATLAS_H);
-            Some((used_h, placed))
+            })
         };
 
-        let (atlas_w, atlas_h, placements) = if let Some((h, p)) = compute_layout(2048) {
-            (2048u32, h, p)
-        } else if let Some((h, p)) = compute_layout(ATLAS_W) {
-            (ATLAS_W, h, p)
-        } else {
-            // 极端自定义大图回退：按 ATLAS_W × ATLAS_H 尽力填充
-            let mut cx = 12u32;
-            let mut cy = 8u32;
-            let mut sh = 8u32;
-            let mut placed = Vec::with_capacity(decoded.len());
-            for (idx, (sprite, sw, h, _, _, _)) in decoded.iter().enumerate() {
-                if cx + *sw + pad > ATLAS_W {
-                    cx = pad;
-                    cy += sh + pad;
-                    sh = 0;
-                }
-                if cy + *h + pad > ATLAS_H {
-                    log::warn!("皮肤图集空间不足，跳过精灵 {:?}", sprite);
-                    continue;
-                }
-                placed.push((idx, cx, cy));
-                cx += *sw + pad;
-                sh = sh.max(*h);
-            }
-            (ATLAS_W, ATLAS_H, placed)
-        };
+        #[cfg(target_arch = "wasm32")]
+        let decoded: Vec<DecodedSprite> = jobs
+            .iter()
+            .filter_map(|(sprite, bucket, path)| {
+                let img = image::open(path).ok()?;
+                Some(decode_sprite_image(*sprite, bucket, img))
+            })
+            .collect();
 
-        let mut pixels = vec![0u8; (atlas_w * atlas_h * 4) as usize];
-        let mut entries = vec![AtlasEntry::default(); SpriteId::COUNT];
-
-        // 左上角放置 4×4 纯白像素块
-        for y in 2..6 {
-            for x in 2..6 {
-                let off = ((y * atlas_w + x) * 4) as usize;
-                pixels[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
-            }
-        }
-        entries[SpriteId::WhitePixel.index()] = AtlasEntry {
-            u0: 3.0 / atlas_w as f32,
-            v0: 3.0 / atlas_h as f32,
-            u1: 5.0 / atlas_w as f32,
-            v1: 5.0 / atlas_h as f32,
-            width: 2,
-            height: 2,
-            source_width: 2.0,
-            source_height: 2.0,
-            loaded: true,
-        };
-
-        let mut loaded_sprites = 0usize;
-        for (idx, cur_x, cur_y) in placements {
-            let (sprite, sw, sh, src_w, src_h, ref raw) = decoded[idx];
-            for row in 0..sh {
-                let src_off = (row * sw * 4) as usize;
-                let dst_off = (((cur_y + row) * atlas_w + cur_x) * 4) as usize;
-                pixels[dst_off..dst_off + (sw * 4) as usize]
-                    .copy_from_slice(&raw[src_off..src_off + (sw * 4) as usize]);
-            }
-            // 复制 2px 四边与四角边界（pad = 8），防止线性采样、Mipmap 与 4-sample footprint 渗入透明黑边
-            let copy_px = |pixels: &mut [u8], sx: u32, sy: u32, dx: u32, dy: u32| {
-                let s = ((sy * atlas_w + sx) * 4) as usize;
-                let d = ((dy * atlas_w + dx) * 4) as usize;
-                let px = [pixels[s], pixels[s + 1], pixels[s + 2], pixels[s + 3]];
-                pixels[d..d + 4].copy_from_slice(&px);
-            };
-            for b in 1..=2u32 {
-                for x in 0..sw {
-                    copy_px(&mut pixels, cur_x + x, cur_y, cur_x + x, cur_y - b);
-                    copy_px(&mut pixels, cur_x + x, cur_y + sh - 1, cur_x + x, cur_y + sh - 1 + b);
-                }
-                for y in 0..sh {
-                    copy_px(&mut pixels, cur_x, cur_y + y, cur_x - b, cur_y + y);
-                    copy_px(&mut pixels, cur_x + sw - 1, cur_y + y, cur_x + sw - 1 + b, cur_y + y);
-                }
-                for bx in 1..=2u32 {
-                    copy_px(&mut pixels, cur_x, cur_y, cur_x - bx, cur_y - b);
-                    copy_px(&mut pixels, cur_x + sw - 1, cur_y, cur_x + sw - 1 + bx, cur_y - b);
-                    copy_px(&mut pixels, cur_x, cur_y + sh - 1, cur_x - bx, cur_y + sh - 1 + b);
-                    copy_px(&mut pixels, cur_x + sw - 1, cur_y + sh - 1, cur_x + sw - 1 + bx, cur_y + sh - 1 + b);
-                }
-            }
-            // 使用精确像素边界 [cur_x, cur_x + sw]（无 0.5px 内缩，确保 1:1 像素对齐无外扩！）
-            entries[sprite.index()] = AtlasEntry {
-                u0: cur_x as f32 / atlas_w as f32,
-                v0: cur_y as f32 / atlas_h as f32,
-                u1: (cur_x + sw) as f32 / atlas_w as f32,
-                v1: (cur_y + sh) as f32 / atlas_h as f32,
-                width: sw,
-                height: sh,
-                source_width: src_w,
-                source_height: src_h,
-                loaded: true,
-            };
-            loaded_sprites += 1;
-        }
-
-        // 并行加载 Modern + Standard 烟花贴图
         let root = assets_root.as_deref();
+        #[cfg(not(target_arch = "wasm32"))]
         let (firework_color_ball, standard_firework) = std::thread::scope(|scope| {
             let h_ball = scope.spawn(move || {
                 root.map(|r| r.join("fireworks/color_ball.png"))
                     .filter(|p| p.is_file())
                     .and_then(|p| image::open(p).ok())
-                    .map(|img| {
-                        let rgba = img.to_rgba8();
-                        let (w, h) = rgba.dimensions();
-                        let mut raw = rgba.into_raw();
-                        for px in raw.as_chunks_mut::<4>().0 {
-                            px[3] = 255;
-                        }
-                        BackgroundImage {
-                            width: w,
-                            height: h,
-                            rgba: raw,
-                        }
-                    })
+                    .map(decode_firework_color_ball)
             });
             let load_premul = |rel: &'static str| {
                 scope.spawn(move || {
                     let p = root?.join(rel);
-                    let img = image::open(p).ok()?.to_rgba8();
-                    let (w, h) = img.dimensions();
-                    Some(BackgroundImage {
-                        width: w,
-                        height: h,
-                        rgba: tint_and_premultiply(img.into_raw(), None),
-                    })
+                    image::open(p).ok().map(decode_premul_bg)
                 })
             };
             let h_star = load_premul("fireworks/standard/star.png");
@@ -916,16 +1079,29 @@ impl SkinAtlas {
             (ball, std_fw)
         });
 
-        Self {
-            width: atlas_w,
-            height: atlas_h,
-            pixels,
-            entries,
-            loaded_sprites,
-            skin_key,
-            firework_color_ball,
-            standard_firework,
-        }
+        #[cfg(target_arch = "wasm32")]
+        let (firework_color_ball, standard_firework) = {
+            let ball = root
+                .map(|r| r.join("fireworks/color_ball.png"))
+                .filter(|p| p.is_file())
+                .and_then(|p| image::open(p).ok())
+                .map(decode_firework_color_ball);
+            let load_premul = |rel: &str| {
+                let p = root?.join(rel);
+                image::open(p).ok().map(decode_premul_bg)
+            };
+            let std_fw = (|| {
+                Some(StandardFireworkTextures {
+                    star: load_premul("fireworks/standard/star.png")?,
+                    rays: load_premul("fireworks/standard/rays.png")?,
+                    ring_mask: load_premul("fireworks/standard/ring_mask.png")?,
+                    ring_color: load_premul("fireworks/standard/ring_color.png")?,
+                })
+            })();
+            (ball, std_fw)
+        };
+
+        pack_atlas(skin_key, decoded, firework_color_ball, standard_firework)
     }
 
     #[inline]
@@ -994,6 +1170,22 @@ pub fn default_assets_root() -> Option<PathBuf> {
         return Some(manifest);
     }
     None
+}
+
+/// 从内存字节解码曲目封面图片（PNG/JPEG）为 RGBA8 背景对象（自动限宽 1080px，支持 WASM）。
+pub fn decode_rgba_image(bytes: &[u8]) -> Result<BackgroundImage, String> {
+    let mut img = image::load_from_memory(bytes).map_err(|e| format!("解码图像失败: {e}"))?;
+    let (ow, oh) = img.dimensions();
+    if ow > 1080 || oh > 1080 {
+        img = img.resize(1080, 1080, FilterType::Triangle);
+    }
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(BackgroundImage {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
 }
 
 /// 加载曲目封面图片（PNG/JPEG）为 RGBA8 背景对象（自动限宽 1080px 保持轻量）。

@@ -82,7 +82,7 @@ export function ExportModal() {
     <If when={exportOpen()}>
       <ModalShell
         title={t("export.title")}
-        width={600}
+        width={680}
         height={640}
         onClose={() => exportOpen.set(false)}
         footer={
@@ -92,11 +92,6 @@ export function ExportModal() {
               icon="music"
               label={t("export.wavBtn")}
               onPress={() => { void exportWavDialog(); }}
-            />
-            <ActionButton
-              variant="ghost"
-              label={t("settings.close")}
-              onPress={() => exportOpen.set(false)}
             />
             <If
               when={!running()}
@@ -116,6 +111,11 @@ export function ExportModal() {
                 onPress={() => { void startVideoExportDialog(); }}
               />
             </If>
+            <ActionButton
+              variant="secondary"
+              label={t("settings.close")}
+              onPress={() => exportOpen.set(false)}
+            />
           </>
         }
       >
@@ -132,7 +132,7 @@ export function ExportModal() {
           </View>
         </SurfaceCard>
 
-        <View class="flex-col gap-2">
+        <View class="flex-col gap-1.5">
           <SectionHeader title={t("export.aspect")} />
           <SegmentedControl<AspectId>
             value={curAspect()}
@@ -146,69 +146,71 @@ export function ExportModal() {
           />
         </View>
 
-        <View class="flex-col gap-2">
-          <SectionHeader title={t("export.quality")} />
-          <SegmentedControl<QualityId>
-            value={curQuality()}
-            options={[
-              { value: "720p", label: "720p" },
-              { value: "1080p", label: "1080p" },
-              { value: "1440p", label: "1440p" },
-            ]}
-            onChange={(q) => setDims(curAspect(), q)}
-          />
+        <View class="flex-row gap-3">
+          <View class="flex-1 flex-col gap-1.5">
+            <SectionHeader title={t("export.quality")} />
+            <SegmentedControl<QualityId>
+              value={curQuality()}
+              options={[
+                { value: "720p", label: "720p" },
+                { value: "1080p", label: "1080p" },
+                { value: "1440p", label: "1440p" },
+              ]}
+              onChange={(q) => setDims(curAspect(), q)}
+            />
+          </View>
+          <View class="flex-1 flex-col gap-1.5">
+            <SectionHeader title={t("export.fps")} />
+            <SegmentedControl<string>
+              value={String(cfg().fps)}
+              options={[
+                { value: "30", label: "30 fps" },
+                { value: "60", label: "60 fps" },
+                { value: "120", label: "120 fps" },
+              ]}
+              onChange={(v) => {
+                void patchSettings((s) => {
+                  s.export.fps = Number(v);
+                });
+              }}
+            />
+          </View>
         </View>
 
-        <View class="flex-col gap-2">
-          <SectionHeader title={t("export.fps")} />
-          <SegmentedControl<string>
-            value={String(cfg().fps)}
-            options={[
-              { value: "30", label: "30 fps" },
-              { value: "60", label: "60 fps" },
-              { value: "120", label: "120 fps" },
-            ]}
-            onChange={(v) => {
-              void patchSettings((s) => {
-                s.export.fps = Number(v);
-              });
-            }}
-          />
-        </View>
-
-        <View class="flex-col gap-2">
-          <SectionHeader title={t("export.codec")} />
-          <SegmentedControl<VideoCodec>
-            value={cfg().codec}
-            options={[
-              { value: "H264", label: "H.264" },
-              { value: "H265", label: "H.265" },
-              { value: "Vp9", label: "VP9" },
-              { value: "Gif", label: "GIF" },
-            ]}
-            onChange={(v) => {
-              void patchSettings((s) => {
-                s.export.codec = v;
-              });
-            }}
-          />
-        </View>
-
-        <View class="flex-col gap-2">
-          <SectionHeader title={t("export.accel")} />
-          <SegmentedControl<AccelPreference>
-            value={cfg().accel}
-            options={[
-              { value: "AutoHardwareThenSoftware", label: t("export.accel.auto") },
-              { value: "HardwareOnly", label: t("export.accel.hw") },
-              { value: "SoftwareOnly", label: t("export.accel.sw") },
-            ]}
-            onChange={(v) => {
-              void patchSettings((s) => {
-                s.export.accel = v;
-              });
-            }}
-          />
+        <View class="flex-row gap-3">
+          <View class="flex-1 flex-col gap-1.5">
+            <SectionHeader title={t("export.codec")} />
+            <SegmentedControl<VideoCodec>
+              value={cfg().codec}
+              options={[
+                { value: "H264", label: "H.264" },
+                { value: "H265", label: "H.265" },
+                { value: "Vp9", label: "VP9" },
+                { value: "Gif", label: "GIF" },
+              ]}
+              onChange={(v) => {
+                void patchSettings((s) => {
+                  s.export.codec = v;
+                });
+              }}
+            />
+          </View>
+          <View class="flex-1 flex-col gap-1.5">
+            <SectionHeader title={t("export.accel")} />
+            <SegmentedControl<AccelPreference>
+              value={cfg().accel}
+              options={[
+                { value: "AutoHardwareThenSoftware", label: t("export.accel.auto") },
+                { value: "HardwareOnly", label: t("export.accel.hw") },
+                { value: "SoftwareOnly", label: t("export.accel.sw") },
+              ]}
+              onChange={(v) => {
+                void patchSettings((s) => {
+                  s.export.accel = v;
+                });
+              }}
+            />
+          </View>
         </View>
 
         <SliderRow
@@ -225,20 +227,22 @@ export function ExportModal() {
           }}
         />
 
-        <View class="flex-row items-center justify-between pt-2 border-t border-border">
-          <Text class="text-[14px] text-foreground">{t("export.loopRange")}</Text>
-          <Text class="text-[13px] font-mono font-medium text-foreground">{rangeText()}</Text>
-        </View>
-
-        <SwitchRow
-          label={t("export.hwDecode")}
-          checked={cfg().hw_decode_pv}
-          onChange={(v) => {
-            void patchSettings((s) => {
-              s.export.hw_decode_pv = v;
-            });
-          }}
-        />
+        <SurfaceCard class="gap-2">
+          <View class="flex-row items-center justify-between">
+            <Text class="text-[14px] text-foreground">{t("export.loopRange")}</Text>
+            <Text class="text-[13px] font-mono font-medium text-foreground">{rangeText()}</Text>
+          </View>
+          <View class="h-px bg-border" />
+          <SwitchRow
+            label={t("export.hwDecode")}
+            checked={cfg().hw_decode_pv}
+            onChange={(v) => {
+              void patchSettings((s) => {
+                s.export.hw_decode_pv = v;
+              });
+            }}
+          />
+        </SurfaceCard>
 
         <If when={status().state === "running"}>
           <SurfaceCard>

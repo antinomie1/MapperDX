@@ -7,14 +7,16 @@ members = [
     "crates/mapperdx-player",
     "crates/mapperdx-export",
     "crates/mapperdx-app",
+    "crates/mapperdx-web",
+    "crates/mapperdx-web-editor",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0"
-repository = "https://github.com/MapperDX/MapperDX"
-authors = ["MapperDX Contributors"]
+repository = "https://github.com/antinomie1/MapperDX"
+authors = ["antinomie1"]
 rust-version = "1.97"
 
 [workspace.dependencies]

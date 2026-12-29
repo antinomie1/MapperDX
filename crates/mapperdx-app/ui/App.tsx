@@ -48,9 +48,9 @@ function App() {
           handleClass="bg-border group-hover:bg-foreground/35 transition-colors"
         >
           <ResizablePanel
-            size={232}
-            minSize={204}
-            maxSize={360}
+            size={284}
+            minSize={276}
+            maxSize={420}
             visible={showSidebar()}
           >
             <SidebarPanel />
@@ -60,19 +60,19 @@ function App() {
             when={!swapped()}
             else={
               <>
-                <ResizablePanel size={620} minSize={440} maxSize={960}>
+                <ResizablePanel size={580} minSize={440} maxSize={960}>
                   <RightPanel />
                 </ResizablePanel>
-                <ResizablePanel minSize={280}>
+                <ResizablePanel minSize={368}>
                   <CenterWorkspace />
                 </ResizablePanel>
               </>
             }
           >
-            <ResizablePanel minSize={280}>
+            <ResizablePanel minSize={368}>
               <CenterWorkspace />
             </ResizablePanel>
-            <ResizablePanel size={620} minSize={440} maxSize={960}>
+            <ResizablePanel size={580} minSize={440} maxSize={960}>
               <RightPanel />
             </ResizablePanel>
           </If>

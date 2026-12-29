@@ -188,3 +188,33 @@ fn alpha_full_rendering_features_end_to_end() {
         assert!(rgba.iter().any(|&v| v > 40));
     }
 }
+
+#[test]
+fn memory_atlas_and_asset_manifest_match_disk() {
+    use std::collections::HashMap;
+    use mapperdx_player::skin::default_assets_root;
+
+    let root = default_assets_root().expect("应能定位内置 assets/ 目录");
+    for preset in [SkinPreset::Dx, SkinPreset::Sd] {
+        let paths = SkinAtlas::required_asset_paths(preset);
+        assert!(!paths.is_empty());
+        let mut mem = HashMap::new();
+        for rel in &paths {
+            let full = root.join(rel);
+            assert!(
+                full.is_file(),
+                "required_asset_paths 列出但磁盘缺失资源: {}",
+                full.display()
+            );
+            mem.insert(rel.clone(), std::fs::read(&full).unwrap());
+        }
+        let disk_atlas = SkinAtlas::load(preset, None);
+        let mem_atlas = SkinAtlas::from_memory(preset, &mem);
+        assert_eq!(
+            mem_atlas.loaded_sprites, disk_atlas.loaded_sprites,
+            "内存图集精灵数应与磁盘加载完全一致 ({preset:?})"
+        );
+        assert!(mem_atlas.firework_color_ball.is_some());
+        assert!(mem_atlas.standard_firework.is_some());
+    }
+}

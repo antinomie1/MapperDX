@@ -1,0 +1,25 @@
+[package]
+name = "mapperdx-web"
+description = "MapperDX 网页端 WASM 谱面播放器绑定（wgpu WebGPU / WebGL2 + wasm-bindgen）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mapperdx-simai.workspace = true
+mapperdx-player.workspace = true
+wgpu.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["webgpu", "webgl", "wgsl"] }

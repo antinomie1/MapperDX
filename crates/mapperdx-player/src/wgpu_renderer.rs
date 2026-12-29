@@ -14,6 +14,7 @@ use crate::center_hud::{
     CaptionCacheKey, CenterHudBitmap, CenterHudKey, build_center_hud_key, rasterize_caption,
     rasterize_center_hud,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use crate::config::SkinPreset;
 use crate::effects::ModernFireworkState;
 use crate::scene::{FrameScene, SpriteDraw, SpriteEffect};
@@ -1570,25 +1571,82 @@ impl WgpuChartRenderer {
         }
     }
 
+    /// 清空已注册的自定义 Alpha 贴图缓存。
+    pub fn clear_custom_images(&mut self) {
+        self.custom_textures.clear();
+    }
+
+    /// 从内存字节注册自定义 Alpha 贴图（专供 Web / WASM 在无文件系统环境下支持 `<IMG*...>`）。
+    pub fn register_custom_image_bytes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> bool {
+        let Ok(img) = image::load_from_memory(bytes) else {
+            return false;
+        };
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let aspect = w.max(1) as f32 / h.max(1) as f32;
+        let mut raw = rgba.into_raw();
+        for px in raw.as_chunks_mut::<4>().0 {
+            let a = px[3] as f32 / 255.0;
+            px[0] = (px[0] as f32 * a).round().clamp(0.0, 255.0) as u8;
+            px[1] = (px[1] as f32 * a).round().clamp(0.0, 255.0) as u8;
+            px[2] = (px[2] as f32 * a).round().clamp(0.0, 255.0) as u8;
+        }
+        let (tex, view) = create_rgba_texture_with_mips(device, queue, w, h, &raw, true);
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mapperdx-custom-img-bg"),
+            layout: &self.sprite_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.sprite_frame_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
+                },
+            ],
+        });
+        let key = rel_path.replace('\\', "/").trim_start_matches("./").to_owned();
+        self.custom_textures.insert(key, Some((tex, bg, aspect)));
+        true
+    }
+
     fn ensure_custom_textures(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         paths: &[String],
     ) {
-        if paths.is_empty() {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (device, queue, paths);
             return;
         }
-        let Some(base_dir) = self.chart_dir.clone() else {
-            return;
-        };
-        for rel in paths {
-            if self.custom_textures.contains_key(rel) {
-                continue;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if paths.is_empty() {
+                return;
             }
-            let full = base_dir.join(rel);
-            let loaded = if full.is_file() {
-                image::open(&full).ok().map(|img| {
+            let Some(base_dir) = self.chart_dir.clone() else {
+                return;
+            };
+            for rel in paths {
+                if self.custom_textures.contains_key(rel) {
+                    continue;
+                }
+                let full = base_dir.join(rel);
+                let loaded = if full.is_file() {
+                    image::open(&full).ok().map(|img| {
                     let rgba = img.to_rgba8();
                     let (w, h) = rgba.dimensions();
                     let aspect = w.max(1) as f32 / h.max(1) as f32;
@@ -1623,7 +1681,8 @@ impl WgpuChartRenderer {
             } else {
                 None
             };
-            self.custom_textures.insert(rel.clone(), loaded);
+                self.custom_textures.insert(rel.clone(), loaded);
+            }
         }
     }
 
@@ -2605,6 +2664,32 @@ fn create_rgba_texture_with_mips(
         let mut prev_w = w as usize;
         let mut prev_h = h as usize;
         let mut prev = rgba.to_vec();
+        let downsample_rows =
+            |prev_ref: &[u8], pw: usize, ph: usize, nw: usize, y_start: usize, out_chunk: &mut [u8]| {
+                let chunk_rows = out_chunk.len() / (nw * 4);
+                let pw_bytes = pw * 4;
+                for ly in 0..chunk_rows {
+                    let y = y_start + ly;
+                    let sy0 = (y * 2).min(ph - 1);
+                    let sy1 = (y * 2 + 1).min(ph - 1);
+                    let row0 = &prev_ref[sy0 * pw_bytes..(sy0 + 1) * pw_bytes];
+                    let row1 = &prev_ref[sy1 * pw_bytes..(sy1 + 1) * pw_bytes];
+                    let dst_row = &mut out_chunk[ly * nw * 4..(ly + 1) * nw * 4];
+                    for x in 0..nw {
+                        let sx0 = (x * 2).min(pw - 1) * 4;
+                        let sx1 = (x * 2 + 1).min(pw - 1) * 4;
+                        let d = x * 4;
+                        for c in 0..4 {
+                            let sum = row0[sx0 + c] as u32
+                                + row0[sx1 + c] as u32
+                                + row1[sx0 + c] as u32
+                                + row1[sx1 + c] as u32;
+                            dst_row[d + c] = ((sum + 2) >> 2) as u8;
+                        }
+                    }
+                }
+            };
+        #[cfg(not(target_arch = "wasm32"))]
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -2614,36 +2699,22 @@ fn create_rgba_texture_with_mips(
             let nh = (prev_h / 2).max(1);
             let mut next = vec![0u8; nw * nh * 4];
             let prev_ref = prev.as_slice();
-            let rows_per_chunk = nh.div_ceil(threads).max(1);
-            std::thread::scope(|scope| {
-                for (ci, out_chunk) in next.chunks_mut(rows_per_chunk * nw * 4).enumerate() {
-                    let y_start = ci * rows_per_chunk;
-                    let chunk_rows = out_chunk.len() / (nw * 4);
-                    scope.spawn(move || {
-                        let pw_bytes = prev_w * 4;
-                        for ly in 0..chunk_rows {
-                            let y = y_start + ly;
-                            let sy0 = (y * 2).min(prev_h - 1);
-                            let sy1 = (y * 2 + 1).min(prev_h - 1);
-                            let row0 = &prev_ref[sy0 * pw_bytes..(sy0 + 1) * pw_bytes];
-                            let row1 = &prev_ref[sy1 * pw_bytes..(sy1 + 1) * pw_bytes];
-                            let dst_row = &mut out_chunk[ly * nw * 4..(ly + 1) * nw * 4];
-                            for x in 0..nw {
-                                let sx0 = (x * 2).min(prev_w - 1) * 4;
-                                let sx1 = (x * 2 + 1).min(prev_w - 1) * 4;
-                                let d = x * 4;
-                                for c in 0..4 {
-                                    let sum = row0[sx0 + c] as u32
-                                        + row0[sx1 + c] as u32
-                                        + row1[sx0 + c] as u32
-                                        + row1[sx1 + c] as u32;
-                                    dst_row[d + c] = ((sum + 2) >> 2) as u8;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let rows_per_chunk = nh.div_ceil(threads).max(1);
+                std::thread::scope(|scope| {
+                    for (ci, out_chunk) in next.chunks_mut(rows_per_chunk * nw * 4).enumerate() {
+                        let y_start = ci * rows_per_chunk;
+                        scope.spawn(move || {
+                            downsample_rows(prev_ref, prev_w, prev_h, nw, y_start, out_chunk);
+                        });
+                    }
+                });
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                downsample_rows(prev_ref, prev_w, prev_h, nw, 0, &mut next);
+            }
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &tex,
@@ -2673,9 +2744,11 @@ fn create_rgba_texture_with_mips(
     (tex, view)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const OFFSCREEN_READBACK_SLOTS: usize = 3;
 
 /// 无头 GPU 离屏渲染目标（专供 `mapperdx-export` 离线高帧率视频导出使用，支持 3 槽位异步环形回读与零磁盘落地）。
+#[cfg(not(target_arch = "wasm32"))]
 pub struct OffscreenGpuTarget {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -2693,6 +2766,7 @@ pub struct OffscreenGpuTarget {
     padded_bytes_per_row: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl OffscreenGpuTarget {
     /// 便捷构造方法：自动加载指定皮肤预设与可选覆盖目录并初始化无头 GPU 目标。
     pub fn try_new(
