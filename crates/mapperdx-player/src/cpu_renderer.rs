@@ -1,15 +1,17 @@
 //! 纯 Rust 纹理精灵软件回退合成器（仅在无 GPU 适配器时作为无头导出回退使用）。
 
+use std::sync::Arc;
+
 use crate::scene::{FrameScene, SpriteDraw};
 use crate::skin::SkinAtlas;
 
 #[derive(Debug, Clone)]
 pub struct CpuChartRenderer {
-    atlas: SkinAtlas,
+    atlas: Arc<SkinAtlas>,
 }
 
 impl CpuChartRenderer {
-    pub fn new(atlas: SkinAtlas) -> Self {
+    pub fn new(atlas: Arc<SkinAtlas>) -> Self {
         Self { atlas }
     }
 

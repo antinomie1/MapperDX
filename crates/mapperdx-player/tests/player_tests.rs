@@ -5,9 +5,7 @@ use mapperdx_player::{
     CenterDisplayMode, CpuChartRenderer, OffscreenGpuTarget, PlayerConfig, PreparedChart,
     SkinAtlas, SkinPreset, evaluate_scene,
 };
-use mapperdx_simai::{
-    MaidataDocument, ParseOptions, SlideEndpoint, SlideSegment, SlideShape, parse_chart,
-};
+use mapperdx_simai::{ParseOptions, SlideEndpoint, SlideSegment, SlideShape, parse_chart};
 
 #[test]
 fn default_combo_is_off_and_sd_dedup_loads() {
@@ -53,11 +51,17 @@ fn textured_atlas_and_gpu_cpu_rendering() {
     let w2_d = bake_wifi_ex(2, true, true);
     assert_eq!(w2_d.total_arrows, 11);
 
-    let doc = MaidataDocument::sample();
-    let parsed = parse_chart(
-        &doc.slot(mapperdx_simai::Difficulty::Master).chart_text,
-        ParseOptions::default(),
+    let test_chart = concat!(
+        "(150){4}\n",
+        "1,2,3,4,\n",
+        "5/6,7/8,1b/5b,2x/6x,\n",
+        "{8}\n",
+        "1h[4:1],,3h[4:1],,5-8[8:1],,7^2[8:1],,\n",
+        "1p5[4:1]/5p1[4:1],,,,A1/B2,C1f,D5/E4,Ch[4:1],,\n",
+        "1w5[4:1],,3V57[4:1],,\n",
+        "E\n"
     );
+    let parsed = parse_chart(test_chart, ParseOptions::default());
     let muri = analyze_muri(&parsed.chart, &MuriConfig::default());
     let prepared = PreparedChart::new(parsed.chart);
 
@@ -79,7 +83,7 @@ fn textured_atlas_and_gpu_cpu_rendering() {
     let bmp = rasterize_center_hud(&key).expect("应成功使用 XiaolaiMono 光栅化中央 Combo HUD");
     assert!(bmp.rgba_premul.iter().any(|&b| b > 0));
 
-    let cpu = CpuChartRenderer::new(atlas);
+    let cpu = CpuChartRenderer::new(std::sync::Arc::new(atlas));
     let mut rgba = Vec::new();
     cpu.render_to_rgba(256, 256, &scene, &mut rgba);
     assert_eq!(rgba.len(), 256 * 256 * 4);

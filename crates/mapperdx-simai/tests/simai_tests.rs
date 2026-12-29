@@ -7,7 +7,15 @@ use mapperdx_simai::{
 
 #[test]
 fn maidata_roundtrip() {
-    let doc = MaidataDocument::sample();
+    let mut doc = MaidataDocument {
+        title: "Roundtrip Track".to_owned(),
+        artist: "Composer".to_owned(),
+        designer: "Charter".to_owned(),
+        whole_bpm: Some(150.0),
+        ..Default::default()
+    };
+    doc.slot_mut(Difficulty::Master).level = "13+".to_owned();
+    doc.slot_mut(Difficulty::Master).chart_text = "(150){4}\n1,2,3,4,\n1w5[4:1],,,,\nE\n".to_owned();
     let text = doc.serialize();
     let parsed = MaidataDocument::parse(&text);
     assert_eq!(parsed.title, doc.title);
@@ -299,4 +307,35 @@ fn pad_id_dense_roundtrip() {
         let idx = pad.dense_index();
         assert_eq!(PadId::from_dense_index(idx), Some(pad));
     }
+}
+
+#[test]
+fn miacode_authoring_transforms_and_bookmarks() {
+    use mapperdx_simai::{
+        auto_complete_durations, extract_bookmarks, normalize_chart_text, normalize_fullwidth,
+        reset_to_lane_one, selection_beat_summary,
+    };
+
+    assert_eq!(
+        normalize_fullwidth("（１５０）｛４｝１，２，３，４，"),
+        "(150){4}1,2,3,4,"
+    );
+    assert_eq!(reset_to_lane_one("3,4,5-7[4:1],"), "1,2,3-5[4:1],");
+    assert_eq!(auto_complete_durations("{8}1h,Ch,"), "{8}1h[8:1],Ch[8:1],");
+
+    let norm = normalize_chart_text("|| #Intro\n(150){4}１,２,３,４,５,６,");
+    assert!(norm.contains("|| #Intro\n"));
+    assert!(norm.contains("1,2,3,4,\n"));
+
+    let src = "|| #Intro\n(120){4}\n1,2,3,4,\n|| #Chorus\n5,6,7,8,\nE\n";
+    let parsed = parse_chart(src, ParseOptions::default());
+    let bms = extract_bookmarks(src, &parsed.chart);
+    assert_eq!(bms.len(), 2);
+    assert_eq!(bms[0].title, "Intro");
+    assert_eq!(bms[1].title, "Chorus");
+    assert!(bms[1].time_sec > 1.0);
+
+    let (commas, beats) = selection_beat_summary("{8}1,2,3,4,", 4.0);
+    assert_eq!(commas, 4);
+    assert!((beats - 2.0).abs() < 1e-6);
 }

@@ -57,7 +57,7 @@ fn default_bg_brightness_outer() -> f32 {
     0.50
 }
 
-/// 播放器渲染与外观参数（可直接持久化进设置文件，字段向后兼容旧配置）。
+/// 播放器渲染与外观参数。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerConfig {
     /// 外圈音符流速（1.0 ..= 10.0，默认 7.5）
@@ -69,8 +69,6 @@ pub struct PlayerConfig {
     /// 盘面正方形占短边比例（0.5 ..= 1.0，默认 0.95）
     #[serde(default = "default_layout_scale")]
     pub layout_square_scale: f32,
-    /// 背景暗度（保留旧字段兼容；无媒体时内圈固定纯黑）
-    pub background_dim: f32,
     /// 有封面/PV 时圆盘内圈亮度（0.0..=1.0，默认 0.20）
     #[serde(default = "default_bg_brightness_inner")]
     pub background_brightness_inner: f32,
@@ -118,7 +116,6 @@ impl Default for PlayerConfig {
             touch_speed: 7.5,
             note_scale: 1.0,
             layout_square_scale: default_layout_scale(),
-            background_dim: 0.80,
             background_brightness_inner: default_bg_brightness_inner(),
             background_brightness_outer: default_bg_brightness_outer(),
             skin_preset: SkinPreset::Dx,

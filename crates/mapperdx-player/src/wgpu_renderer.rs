@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -112,7 +113,7 @@ struct PostUniforms {
 /// 跨平台 GPU 谱面渲染器（实时预览与离线视频导出 100% 共享同一管线）。
 pub struct WgpuChartRenderer {
     target_format: wgpu::TextureFormat,
-    atlas: SkinAtlas,
+    atlas: Arc<SkinAtlas>,
 
     // Pass 1a & 1f: Stage Background + Anti-Aliased Dim Mask & Alpha Deferred Outer Cover
     stage_pipeline: wgpu::RenderPipeline,
@@ -229,7 +230,7 @@ impl WgpuChartRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
-        atlas: SkinAtlas,
+        atlas: Arc<SkinAtlas>,
     ) -> Self {
         let premul_blend = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
 
@@ -340,7 +341,7 @@ impl WgpuChartRenderer {
             contents: bytemuck::bytes_of(&StageUniforms {
                 viewport: [1080.0, 1080.0, 0.95, 0.0],
                 media_dim: [1.0, 1.0, 0.0, 1.0],
-                base_color: [0.035, 0.039, 0.059, 0.0],
+                base_color: [0.04, 0.04, 0.045, 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -1233,7 +1234,7 @@ impl WgpuChartRenderer {
         &self.atlas.skin_key
     }
 
-    pub fn set_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: SkinAtlas) {
+    pub fn set_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: Arc<SkinAtlas>) {
         let (tex, view) =
             create_rgba_texture_with_mips(device, queue, atlas.width, atlas.height, &atlas.pixels, true);
         self.atlas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1795,9 +1796,9 @@ impl WgpuChartRenderer {
                 ],
                 media_dim: [self.bg_dims[0], self.bg_dims[1], outer_dark, inner_dark],
                 base_color: [
-                    31.0 / 255.0,
-                    38.0 / 255.0,
-                    50.0 / 255.0,
+                    24.0 / 255.0,
+                    24.0 / 255.0,
+                    27.0 / 255.0,
                     if defer_outer { 1.0 } else { 0.0 },
                 ],
             }),
@@ -1835,12 +1836,13 @@ impl WgpuChartRenderer {
                 xform_row1: disp_r1,
             }),
         );
+        let srgb_flag = if self.target_format.is_srgb() { 1.0 } else { 0.0 };
         queue.write_buffer(
             &self.caption_frame_buf,
             0,
             bytemuck::bytes_of(&SpriteFrameUniforms {
                 params: [w as f32, h as f32, scene.layout_square_scale, scene.anim_wave],
-                xform_row0: [1.0, 0.0, 0.0, 0.0],
+                xform_row0: [1.0, 0.0, 0.0, srgb_flag],
                 xform_row1: [0.0, 1.0, 0.0, 0.0],
             }),
         );
@@ -2699,11 +2701,11 @@ impl OffscreenGpuTarget {
         preset: SkinPreset,
         custom_dir: Option<&std::path::Path>,
     ) -> Option<Self> {
-        let atlas = SkinAtlas::load(preset, custom_dir);
+        let atlas = SkinAtlas::load_cached(preset, custom_dir);
         Self::new(width, height, atlas)
     }
 
-    pub fn new(width: u32, height: u32, atlas: SkinAtlas) -> Option<Self> {
+    pub fn new(width: u32, height: u32, atlas: Arc<SkinAtlas>) -> Option<Self> {
         let w = width.max(16);
         let h = height.max(16);
         let instance = wgpu::Instance::default();

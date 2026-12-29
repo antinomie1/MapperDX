@@ -90,7 +90,15 @@ pub struct SfxBank {
 }
 
 impl SfxBank {
-    /// 加载内置 `assets/SFX` 真实音效，并用可选的用户目录覆盖对应文件。
+    /// 快速构造空音效库（用于启动阶段零阻塞初始化，后台线程异步解码完成后热替换）。
+    pub fn empty(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            clips: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    /// 加载内置 `assets/SFX` 真实音效，并用可选的用户目录覆盖对应文件（并行解码）。
     pub fn load_with_override(sample_rate: u32, custom_dir: Option<&Path>) -> Self {
         let mut clips: [Vec<f32>; SfxKind::COUNT] = std::array::from_fn(|_| Vec::new());
         let builtin = default_sfx_dir();
@@ -101,19 +109,39 @@ impl SfxBank {
             .filter(|d| d.is_dir())
             .collect();
 
-        for kind in SfxKind::ALL {
-            'outer: for dir in &search_dirs {
-                for fname in kind.file_candidates() {
-                    let path = dir.join(fname);
-                    if path.is_file()
-                        && let Ok(track) = decode_audio_file(&path)
-                    {
-                        let resampled = track.resample(sample_rate);
-                        clips[kind as usize] = resampled.samples;
-                        break 'outer;
+        let resolved: Vec<(SfxKind, PathBuf)> = SfxKind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                for dir in &search_dirs {
+                    for fname in kind.file_candidates() {
+                        let path = dir.join(fname);
+                        if path.is_file() {
+                            return Some((kind, path));
+                        }
                     }
                 }
-            }
+                None
+            })
+            .collect();
+
+        let decoded: Vec<(SfxKind, Vec<f32>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = resolved
+                .into_iter()
+                .map(|(kind, path)| {
+                    scope.spawn(move || {
+                        decode_audio_file(&path)
+                            .ok()
+                            .map(|track| (kind, track.resample(sample_rate).samples))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        for (kind, samples) in decoded {
+            clips[kind as usize] = samples;
         }
 
         Self { sample_rate, clips }

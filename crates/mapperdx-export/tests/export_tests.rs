@@ -7,7 +7,7 @@ use mapperdx_export::{
     VideoQualityTier, export_chart_video, probe_ffmpeg,
 };
 use mapperdx_player::{PlayerConfig, PreparedChart};
-use mapperdx_simai::{Difficulty, MaidataDocument, ParseOptions, parse_chart};
+use mapperdx_simai::{ParseOptions, parse_chart};
 
 #[test]
 fn probe_and_export_short_mp4_video() {
@@ -15,9 +15,8 @@ fn probe_and_export_short_mp4_video() {
     assert!(probe.ffmpeg_available, "当前测试环境应安装 FFmpeg");
     assert!(!probe.encoders.is_empty(), "应探测到至少一个可用编码器");
 
-    let doc = MaidataDocument::sample();
     let parsed = parse_chart(
-        &doc.slot(Difficulty::Master).chart_text,
+        "(150){4}\n1,2,3,4,\n5/6,7/8,1b/5b,2x/6x,\n1w5[4:1],,,,\nE\n",
         ParseOptions::default(),
     );
     let prepared = Arc::new(PreparedChart::new(parsed.chart));

@@ -29,8 +29,5 @@ pub use cpu_renderer::CpuChartRenderer;
 pub use scene::{
     FrameScene, GameplayState, HudSnapshot, PreparedChart, SpriteDraw, SpriteEffect, evaluate_scene,
 };
-pub use skin::{
-    BackgroundImage, SkinAtlas, SkinPackInfo, SpriteId, default_skin_root, discover_skin_packs,
-    load_rgba_image,
-};
+pub use skin::{BackgroundImage, SkinAtlas, SpriteId, load_rgba_image, save_rgba_png};
 pub use wgpu_renderer::{OffscreenGpuTarget, WgpuChartRenderer};

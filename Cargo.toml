@@ -28,7 +28,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 log = "0.4"
-env_logger = "0.11"
 parking_lot = "0.12"
 crossbeam-channel = "0.5"
 dirs = "6"
@@ -36,20 +35,23 @@ dirs = "6"
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "pcm", "wav", "flac"] }
 cpal = "0.15"
 
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan", "gles"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ttf-parser = "0.25"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 
-# longbridge/nsh 跨平台原生 GUI（显式关闭 default-features 与 js，仅启用 shader 与 editor）
+# longbridge/nsh 跨平台原生 GUI（仅开启 TSX 所需 js-core、shader 与 editor，关闭其余冗余模块）
 nsh-core = { version = "0.11.1", default-features = false, features = ["shader"] }
 nsh-base = { version = "0.11.1", default-features = false, features = ["editor"] }
+nsh-engine = { version = "0.11.1", default-features = false, features = ["js-core", "shader"] }
 nsh-gpu = "0.11.1"
-nsh-platform-linux = { version = "0.11.1", default-features = false, features = ["shader", "editor"] }
-nsh-platform-macos = { version = "0.11.1", default-features = false, features = ["shader", "editor"] }
-nsh-platform-windows = { version = "0.11.1", default-features = false, features = ["shader", "editor"] }
+nsh-bundler = { version = "0.11.1", default-features = false, features = ["bundle"] }
+nsh-js = { version = "0.11.1", default-features = false }
+nsh-platform-linux = { version = "0.11.1", default-features = false, features = ["js", "shader", "editor"] }
+nsh-platform-macos = { version = "0.11.1", default-features = false, features = ["js", "shader", "editor"] }
+nsh-platform-windows = { version = "0.11.1", default-features = false, features = ["js", "shader", "editor"] }
 
 [profile.dev.package.image]
 opt-level = 2
@@ -63,8 +65,36 @@ opt-level = 2
 [profile.dev.package.fdeflate]
 opt-level = 2
 
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = true
+[profile.dev.package.symphonia-core]
 opt-level = 3
+
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-vorbis]
+opt-level = 3
+
+[profile.dev.package.symphonia-bundle-flac]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-ogg]
+opt-level = 3
+
+[profile.dev.package.symphonia-format-riff]
+opt-level = 3
+
+[profile.dev.package.mapperdx-audio]
+opt-level = 2
+
+[profile.dev.package.mapperdx-simai]
+opt-level = 2
+
+[profile.dev.package.mapperdx-muri]
+opt-level = 2
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+opt-level = "s"

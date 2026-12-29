@@ -318,3 +318,267 @@ pub fn time_to_cursor(chart: &Chart, time_sec: f64) -> Option<(usize, usize)> {
     let tp = &chart.timing_points[idx];
     Some((tp.span.byte_start, tp.span.line))
 }
+
+/// 书签条目（从 `|| #名称` 或 `|| @名称` 注释行提取）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartBookmark {
+    pub title: String,
+    pub line: u32,
+    pub time_sec: f64,
+}
+
+/// 将全角数字、字母与常见标点归一化为标准 ASCII 半角（防止中文输入法导致语法报错）。
+pub fn normalize_fullwidth(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mapped = match ch {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            '\u{3000}' => ' ',
+            '、' => ',',
+            '。' => '.',
+            '【' | '「' => '[',
+            '】' | '」' => ']',
+            '—' | '–' => '-',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// 将谱面（或选区）中的第一个外键定位并整体旋转，使其落在 1 号键位置（重置摆键到 1 号）。
+pub fn reset_to_lane_one(input: &str) -> String {
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut first_lane: Option<u8> = None;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '|' && i + 1 < chars.len() && chars[i + 1] == '|' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '<' if i + 1 < chars.len() && chars[i + 1].is_ascii_alphabetic() => angle += 1,
+            '>' if angle > 0 => angle -= 1,
+            _ if paren == 0 && brace == 0 && bracket == 0 && angle == 0 => {
+                if matches!(c, 'A' | 'B' | 'C' | 'D' | 'E') {
+                    if i + 1 < chars.len() && ('1'..='8').contains(&chars[i + 1]) {
+                        i += 2;
+                        continue;
+                    }
+                } else if ('1'..='8').contains(&c) {
+                    first_lane = Some((c as u8) - b'0');
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    match first_lane {
+        Some(lane) if lane != 1 => rotate_chart_text(input, 1 - lane as i32),
+        _ => input.to_owned(),
+    }
+}
+
+/// 一键谱面整理：全角转半角 + 保留注释与 BPM 标记的按小节规整排版。
+pub fn normalize_chart_text(input: &str) -> String {
+    let ascii = normalize_fullwidth(input);
+    let mut out = String::with_capacity(ascii.len() + 64);
+    let mut divisor = 4usize;
+    let mut commas_in_bar = 0usize;
+
+    for raw_line in ascii.split('\n') {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("||") {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+            out.push('\n');
+            commas_in_bar = 0;
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                out.push_str(&trimmed[i..]);
+                out.push('\n');
+                commas_in_bar = 0;
+                break;
+            }
+            let ch = trimmed[i..].chars().next().unwrap();
+            if ch == '{'
+                && let Some(rel) = trimmed[i + 1..].find('}')
+            {
+                if let Ok(d) = trimmed[i + 1..i + 1 + rel].trim().parse::<usize>()
+                    && d > 0
+                {
+                    divisor = d;
+                }
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&trimmed[i..=i + 1 + rel]);
+                commas_in_bar = 0;
+                i += 1 + rel + 1;
+                continue;
+            }
+            if ch == '('
+                && let Some(rel) = trimmed[i + 1..].find(')')
+            {
+                if !out.is_empty() && !out.ends_with('\n') && commas_in_bar == 0 {
+                    out.push('\n');
+                }
+                out.push_str(&trimmed[i..=i + 1 + rel]);
+                i += 1 + rel + 1;
+                continue;
+            }
+            out.push(ch);
+            if ch == ',' {
+                commas_in_bar += 1;
+                if commas_in_bar >= divisor {
+                    out.push('\n');
+                    commas_in_bar = 0;
+                }
+            }
+            i += ch.len_utf8();
+        }
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// 为缺省时值的长条（`1h` / `Ch`）或滑星（`1-5` 等）按当前分拍 `{n}` 自动补全 `[n:1]`。
+pub fn auto_complete_durations(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 32);
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut div = 4usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '|' && i + 1 < chars.len() && chars[i + 1] == '|' {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if c == '{' {
+            let start = i;
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != '}' {
+                j += 1;
+            }
+            if j < chars.len() {
+                let inner: String = chars[start + 1..j].iter().collect();
+                if let Ok(d) = inner.trim().parse::<usize>()
+                    && d > 0
+                {
+                    div = d;
+                }
+                for ch in &chars[start..=j] {
+                    out.push(*ch);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        // 识别 Hold (`1h`, `Ch`, `C1h`) 后紧跟分隔符但未带 `[`
+        if c == 'h' {
+            let next = chars.get(i + 1).copied();
+            if matches!(next, None | Some(',' | '/' | '\n' | '\r' | ' ')) {
+                out.push_str(&format!("[{div}:1]"));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 从谱面文本提取书签（支持 `|| #书签名` 或 `|| @书签名`）。
+pub fn extract_bookmarks(input: &str, chart: &Chart) -> Vec<ChartBookmark> {
+    let mut out = Vec::new();
+    let mut byte_off = 0usize;
+    for (idx, line) in input.split('\n').enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("||") {
+            let body = rest.trim();
+            if let Some(title) = body
+                .strip_prefix('#')
+                .or_else(|| body.strip_prefix('@'))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(ChartBookmark {
+                    title: title.to_owned(),
+                    line: (idx + 1) as u32,
+                    time_sec: cursor_to_time(chart, byte_off),
+                });
+            }
+        }
+        byte_off += line.len() + 1;
+    }
+    out
+}
+
+/// 计算选区文本包含的逗号步数与折算四分拍数（用于状态栏实时显示选区拍数）。
+pub fn selection_beat_summary(text: &str, fallback_divisor: f64) -> (usize, f64) {
+    let mut div = if fallback_divisor > 0.0 {
+        fallback_divisor
+    } else {
+        4.0
+    };
+    let mut commas = 0usize;
+    let mut beats = 0.0_f64;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'{'
+            && let Some(rel) = text[i + 1..].find('}')
+        {
+            if let Ok(d) = text[i + 1..i + 1 + rel].trim().parse::<f64>()
+                && d > 0.0
+            {
+                div = d;
+            }
+            i += 1 + rel + 1;
+            continue;
+        }
+        if bytes[i] == b',' {
+            commas += 1;
+            beats += 4.0 / div;
+        }
+        i += 1;
+    }
+    (commas, beats)
+}

@@ -273,15 +273,12 @@ pub struct AudioEngine {
     atomic_dur_bits: Arc<AtomicU64>,
     atomic_playing: Arc<AtomicBool>,
     has_hw_stream: Arc<AtomicBool>,
-    _stream: Option<cpal::Stream>,
+    _hw_shutdown: Option<std::sync::mpsc::Sender<()>>,
 }
 
-// `cpal::Stream` 在某些平台并非 Send，本结构体只在主/服务线程持有或通过 Arc<Mutex> 访问状态
 impl AudioEngine {
-    /// 创建音频引擎；若当前环境无可用输出设备（如无头容器），自动回退到高精度虚拟时钟。
+    /// 创建音频引擎；音频设备打开与 SFX 解码均在后台异步完成（零阻塞启动），无声卡时自动使用高精度虚拟时钟。
     pub fn new(sfx_dir: Option<&Path>) -> Self {
-        let mut sample_rate = DEFAULT_SAMPLE_RATE;
-        let mut hw_stream: Option<cpal::Stream> = None;
         let clock_epoch = Instant::now();
         let atomic_pos_bits = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
         let atomic_anchor_nanos = Arc::new(AtomicU64::new(0));
@@ -291,9 +288,9 @@ impl AudioEngine {
         let has_hw_stream = Arc::new(AtomicBool::new(false));
 
         let shared = Arc::new(Mutex::new(PlaybackShared {
-            sample_rate,
+            sample_rate: DEFAULT_SAMPLE_RATE,
             bgm: None,
-            sfx_bank: Arc::new(SfxBank::load_with_override(sample_rate, sfx_dir)),
+            sfx_bank: Arc::new(SfxBank::empty(DEFAULT_SAMPLE_RATE)),
             sfx_events: Arc::new(Vec::new()),
             next_sfx_idx: 0,
             voices: Vec::with_capacity(32),
@@ -312,34 +309,72 @@ impl AudioEngine {
             atomic_playing: Arc::clone(&atomic_playing),
         }));
 
-        if let Some(device) = cpal::default_host().default_output_device()
-            && let Ok(config) = device.default_output_config()
-        {
-            sample_rate = config.sample_rate().0;
-            let channels = config.channels() as usize;
-            {
-                let mut st = shared.lock();
-                st.sample_rate = sample_rate;
-                st.sfx_bank = Arc::new(SfxBank::load_with_override(sample_rate, sfx_dir));
-            }
-            let shared_cb = Arc::clone(&shared);
-            let stream_cfg: cpal::StreamConfig = config.into();
-            if let Ok(stream) = device.build_output_stream(
-                &stream_cfg,
-                move |data: &mut [f32], _| {
-                    shared_cb.lock().render_audio_buffer(data, channels);
-                },
-                |err| {
-                    log::warn!("音频输出回调错误: {err}");
-                },
-                None,
-            ) && stream.play().is_ok()
-            {
-                shared.lock().has_hw_stream = true;
-                has_hw_stream.store(true, Ordering::Relaxed);
-                hw_stream = Some(stream);
-            }
-        }
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+        let shared_bg = Arc::clone(&shared);
+        let has_hw_bg = Arc::clone(&has_hw_stream);
+        let custom_dir = sfx_dir.map(Path::to_path_buf);
+
+        let spawned = std::thread::Builder::new()
+            .name("mapperdx-audio-hw".to_owned())
+            .spawn(move || {
+                let device_cfg = cpal::default_host()
+                    .default_output_device()
+                    .and_then(|dev| dev.default_output_config().ok().map(|cfg| (dev, cfg)));
+                let sample_rate = device_cfg
+                    .as_ref()
+                    .map(|(_, cfg)| cfg.sample_rate().0)
+                    .unwrap_or(DEFAULT_SAMPLE_RATE);
+
+                {
+                    let mut st = shared_bg.lock();
+                    st.sample_rate = sample_rate;
+                }
+
+                // 后台线程并行加载 SFX，与打开音频流互不阻塞主线程
+                let shared_sfx = Arc::clone(&shared_bg);
+                let sfx_loader = std::thread::Builder::new()
+                    .name("mapperdx-sfx-loader".to_owned())
+                    .spawn(move || {
+                        let bank = Arc::new(SfxBank::load_with_override(
+                            sample_rate,
+                            custom_dir.as_deref(),
+                        ));
+                        shared_sfx.lock().sfx_bank = bank;
+                    })
+                    .ok();
+
+                let mut active_stream: Option<cpal::Stream> = None;
+                if let Some((device, config)) = device_cfg {
+                    let channels = config.channels() as usize;
+                    let shared_cb = Arc::clone(&shared_bg);
+                    let stream_cfg: cpal::StreamConfig = config.into();
+                    if let Ok(stream) = device.build_output_stream(
+                        &stream_cfg,
+                        move |data: &mut [f32], _| {
+                            shared_cb.lock().render_audio_buffer(data, channels);
+                        },
+                        |err| {
+                            log::warn!("音频输出回调错误: {err}");
+                        },
+                        None,
+                    ) && stream.play().is_ok()
+                    {
+                        shared_bg.lock().has_hw_stream = true;
+                        has_hw_bg.store(true, Ordering::Relaxed);
+                        active_stream = Some(stream);
+                    }
+                }
+
+                if let Some(handle) = sfx_loader {
+                    let _ = handle.join();
+                }
+
+                if active_stream.is_some() {
+                    let _ = shutdown_rx.recv();
+                    drop(active_stream);
+                }
+            })
+            .is_ok();
 
         Self {
             shared,
@@ -350,7 +385,7 @@ impl AudioEngine {
             atomic_dur_bits,
             atomic_playing,
             has_hw_stream,
-            _stream: hw_stream,
+            _hw_shutdown: spawned.then_some(shutdown_tx),
         }
     }
 

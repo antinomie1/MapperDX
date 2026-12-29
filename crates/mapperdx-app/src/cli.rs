@@ -12,7 +12,9 @@ use mapperdx_export::{
 };
 use mapperdx_muri::{MuriConfig, analyze_muri};
 use mapperdx_player::{CenterDisplayMode, PlayerConfig, PreparedChart};
-use mapperdx_simai::{Difficulty, MaidataDocument, ParseOptions, compute_stats, parse_chart};
+use mapperdx_simai::{
+    Difficulty, MaidataDocument, ParseOptions, compute_stats, discover_chart_media, parse_chart,
+};
 
 /// 若命令行传入子命令则执行并退出；无参数时返回 `None` 以启动图形界面。
 pub fn try_run_cli(args: &[String]) -> Option<ExitCode> {
@@ -42,6 +44,7 @@ pub fn try_run_cli(args: &[String]) -> Option<ExitCode> {
         }
         "check" => Some(cmd_check(&args[2..])),
         "export" => Some(cmd_export(&args[2..])),
+        other if std::path::Path::new(other).is_file() => None,
         other => {
             eprintln!("未知子命令: {other}");
             print_help();
@@ -232,33 +235,19 @@ fn cmd_export(args: &[String]) -> ExitCode {
         },
     );
     let prepared = Arc::new(PreparedChart::new(parsed.chart));
-    let bgm = maidata_path.parent().and_then(|dir| {
-        for name in ["track.mp3", "track.ogg", "track.wav", "track.flac"] {
-            let p = dir.join(name);
-            if p.is_file()
-                && let Ok(t) = decode_audio_file(&p)
-            {
-                return Some(t);
-            }
-        }
-        None
-    });
-    if let Some(dir) = maidata_path.parent() {
-        if cfg.pv_video_path.is_none() && !args.iter().any(|a| a == "--no-pv") {
-            let pv = dir.join("pv.mp4");
-            if pv.is_file() {
-                cfg.pv_video_path = Some(pv);
-            }
-        }
-        if cfg.bg_image_path.is_none() && !args.iter().any(|a| a == "--no-bg") {
-            for name in ["bg.jpg", "bg.png", "bg.jpeg", "bg.webp"] {
-                let p = dir.join(name);
-                if p.is_file() {
-                    cfg.bg_image_path = Some(p);
-                    break;
-                }
-            }
-        }
+    let media = maidata_path
+        .parent()
+        .map(discover_chart_media)
+        .unwrap_or_default();
+    let bgm = media
+        .bgm
+        .as_deref()
+        .and_then(|p| decode_audio_file(p).ok());
+    if cfg.pv_video_path.is_none() && !args.iter().any(|a| a == "--no-pv") {
+        cfg.pv_video_path = media.pv_video;
+    }
+    if cfg.bg_image_path.is_none() && !args.iter().any(|a| a == "--no-bg") {
+        cfg.bg_image_path = media.bg_image;
     }
 
     let bank = SfxBank::default();

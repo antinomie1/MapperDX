@@ -115,6 +115,12 @@ fn tint_note(original: vec3<f32>, dst_col: vec3<f32>) -> vec3<f32> {
     return mix(mix(original, vec3<f32>(grey), guard), tinted, smoothstep(0.05, 0.20, chroma));
 }
 
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (in.opacity <= 0.0005) {
@@ -173,6 +179,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (frame.xform_row0.w > 0.5) {
+        color = srgb_to_linear(color);
+    }
     let out_alpha = texel.a * in.opacity * arc_cov;
     return vec4<f32>(color * out_alpha, out_alpha);
 }

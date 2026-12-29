@@ -1,8 +1,8 @@
-//! 桥接 `mapperdx-player::WgpuChartRenderer`（22 层真实皮肤 + Modern Firework + 中央描边 HUD）与 `nsh-gpu::GpuRenderer`。
+//! 桥接 `mapperdx-player::WgpuChartRenderer`（22 层真实皮肤 + 烟花 + 中央描边 HUD + Alpha 后处理）与 `nsh-gpu::GpuRenderer`。
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use mapperdx_muri::MuriReport;
 use mapperdx_player::{
@@ -21,12 +21,15 @@ pub struct PlayerRenderShared {
     pub is_playing: bool,
     pub clock_fn: Arc<dyn Fn() -> f64 + Send + Sync>,
     pub waker: Option<GpuWaker>,
-    /// 是否已完成至少一帧 GPU 提交并通知主线程上屏（解决启动后需点击才渲染问题）
+    /// 至少完成一帧 GPU 提交标志（保证冷启动首屏无需点击即上屏）
     pub first_frame_rendered: Arc<AtomicBool>,
+    /// 待补刷帧数（暂停态拖动进度条、加载封面或切换设置时保证 100% 刷出最新画面）
+    pub dirty_frames: AtomicU8,
 }
 
 impl PlayerRenderShared {
     pub fn wake(&self) {
+        self.dirty_frames.store(2, Ordering::Release);
         if let Some(w) = &self.waker {
             w.wake();
         }
@@ -37,10 +40,9 @@ impl PlayerRenderShared {
 pub struct MapperDxGpuRenderer {
     shared: Arc<Mutex<PlayerRenderShared>>,
     renderer: Option<WgpuChartRenderer>,
-    preloaded_atlas: Option<SkinAtlas>,
+    preloaded_atlas: Option<Arc<SkinAtlas>>,
     uploaded_bg_id: u64,
     waker: Option<GpuWaker>,
-    /// 启动首几帧保持 `animating() == true`，保证读回缓冲区完成后立即上屏无需点击
     startup_ticks_left: u8,
 }
 
@@ -66,21 +68,28 @@ impl GpuRenderer for MapperDxGpuRenderer {
             st.player_config.clone()
         };
         self.waker = Some(waker.clone());
-        // 在 prepare 阶段提前解码并打包皮肤图集，避免阻塞首个渲染帧
         if self.preloaded_atlas.is_none() && self.renderer.is_none() {
             self.preloaded_atlas =
-                Some(SkinAtlas::load(cfg.skin_preset, cfg.custom_skin_dir.as_deref()));
+                Some(SkinAtlas::load_cached(cfg.skin_preset, cfg.custom_skin_dir.as_deref()));
         }
         waker.wake();
     }
 
     fn animating(&self) -> bool {
-        self.startup_ticks_left > 0 || self.shared.lock().is_playing
+        if self.startup_ticks_left > 0 {
+            return true;
+        }
+        let st = self.shared.lock();
+        st.is_playing || st.dirty_frames.load(Ordering::Acquire) > 0
     }
 
     fn render(&mut self, frame: &mut GpuFrame<'_>) {
         let (prepared, cfg, muri, bg_img, chart_dir, t, first_rendered) = {
             let st = self.shared.lock();
+            let cur_dirty = st.dirty_frames.load(Ordering::Acquire);
+            if cur_dirty > 0 {
+                st.dirty_frames.store(cur_dirty - 1, Ordering::Release);
+            }
             let t = (st.clock_fn)();
             (
                 Arc::clone(&st.prepared),
@@ -106,17 +115,14 @@ impl GpuRenderer for MapperDxGpuRenderer {
                 .unwrap_or_default()
         );
 
-        let need_rebuild = self
-            .renderer
-            .as_ref()
-            .is_none_or(|r| r.format() != format);
+        let need_rebuild = self.renderer.as_ref().is_none_or(|r| r.format() != format);
         if need_rebuild {
             let atlas = self
                 .preloaded_atlas
                 .take()
                 .filter(|a| a.skin_key == wanted_key)
                 .unwrap_or_else(|| {
-                    SkinAtlas::load(cfg.skin_preset, cfg.custom_skin_dir.as_deref())
+                    SkinAtlas::load_cached(cfg.skin_preset, cfg.custom_skin_dir.as_deref())
                 });
             self.renderer = Some(WgpuChartRenderer::new(
                 frame.device(),
@@ -128,7 +134,7 @@ impl GpuRenderer for MapperDxGpuRenderer {
         } else if let Some(r) = self.renderer.as_mut()
             && r.skin_key() != wanted_key
         {
-            let atlas = SkinAtlas::load(cfg.skin_preset, cfg.custom_skin_dir.as_deref());
+            let atlas = SkinAtlas::load_cached(cfg.skin_preset, cfg.custom_skin_dir.as_deref());
             r.set_atlas(frame.device(), frame.queue(), atlas);
         }
 

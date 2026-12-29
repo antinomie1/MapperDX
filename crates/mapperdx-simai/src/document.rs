@@ -58,19 +58,6 @@ impl Difficulty {
             Self::Utage => "UTAGE",
         }
     }
-
-    /// 对应官方配色（RGBA 0..1）。
-    pub fn accent_color(self) -> [f32; 4] {
-        match self {
-            Self::Easy => [0.22, 0.72, 0.94, 1.0],
-            Self::Basic => [0.43, 0.83, 0.27, 1.0],
-            Self::Advanced => [0.97, 0.72, 0.16, 1.0],
-            Self::Expert => [0.95, 0.31, 0.43, 1.0],
-            Self::Master => [0.65, 0.34, 0.93, 1.0],
-            Self::ReMaster => [0.89, 0.74, 0.99, 1.0],
-            Self::Utage => [0.96, 0.35, 0.76, 1.0],
-        }
-    }
 }
 
 impl fmt::Display for Difficulty {
@@ -111,11 +98,11 @@ pub struct MaidataDocument {
 impl Default for MaidataDocument {
     fn default() -> Self {
         Self {
-            title: "Untitled".to_owned(),
-            artist: "Unknown".to_owned(),
-            designer: "MapperDX".to_owned(),
+            title: String::new(),
+            artist: String::new(),
+            designer: String::new(),
             first_offset_sec: 0.0,
-            whole_bpm: Some(120.0),
+            whole_bpm: None,
             short_id: String::new(),
             smsg: String::new(),
             difficulties: std::array::from_fn(|_| DifficultySlot::default()),
@@ -125,33 +112,6 @@ impl Default for MaidataDocument {
 }
 
 impl MaidataDocument {
-    /// 创建一个带示范谱面的默认工程文档，便于首次打开即刻预览与编辑。
-    pub fn sample() -> Self {
-        let mut doc = Self {
-            title: "MapperDX Demo".to_owned(),
-            artist: "MapperDX Synth".to_owned(),
-            designer: "MapperDX".to_owned(),
-            first_offset_sec: 0.0,
-            whole_bpm: Some(150.0),
-            ..Default::default()
-        };
-        doc.slot_mut(Difficulty::Master).level = "13+".to_owned();
-        doc.slot_mut(Difficulty::Master).chart_text = concat!(
-            "(150){4}\n",
-            "1,2,3,4,\n",
-            "5/6,7/8,1b/5b,2x/6x,\n",
-            "{8}\n",
-            "1h[4:1],,3h[4:1],,5-8[8:1],,7^2[8:1],,\n",
-            "1p5[4:1]/5p1[4:1],,,,A1/B2,C1f,D5/E4,Ch[4:1],,\n",
-            "{4}\n",
-            "1w5[4:1],,3V57[4:1],,\n",
-            "1b/8b,2b/7b,3b/6b,4b/5b,\n",
-            "E\n"
-        )
-        .to_owned();
-        doc
-    }
-
     pub fn slot(&self, diff: Difficulty) -> &DifficultySlot {
         &self.difficulties[diff.slot() - 1]
     }
@@ -331,5 +291,31 @@ fn format_float(v: f64) -> String {
     } else {
         let s = format!("{v:.6}");
         s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+/// 谱面目录内自动探测到的关联媒体文件路径。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChartMediaPaths {
+    pub bgm: Option<std::path::PathBuf>,
+    pub bg_image: Option<std::path::PathBuf>,
+    pub pv_video: Option<std::path::PathBuf>,
+}
+
+/// 扫描谱面所在目录的标准媒体文件（`track.*`、`bg.*`、`pv.mp4`）。
+pub fn discover_chart_media(dir: &Path) -> ChartMediaPaths {
+    let bgm = ["track.mp3", "track.ogg", "track.wav", "track.flac"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file());
+    let bg_image = ["bg.jpg", "bg.png", "bg.jpeg", "bg.webp"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file());
+    let pv = dir.join("pv.mp4");
+    ChartMediaPaths {
+        bgm,
+        bg_image,
+        pv_video: pv.is_file().then_some(pv),
     }
 }

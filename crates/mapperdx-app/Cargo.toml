@@ -1,6 +1,6 @@
 [package]
 name = "mapperdx-app"
-description = "MapperDX 高性能轻量级跨平台 maimaiDX 制谱器主程序（基于 longbridge/nsh，关闭 JS）"
+description = "MapperDX 高性能轻量级跨平台 maimaiDX 制谱器主程序（基于 longbridge/nsh TSX + Rust）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,12 +21,18 @@ mapperdx-export.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
-env_logger.workspace = true
 parking_lot.workspace = true
 dirs.workspace = true
 nsh-core.workspace = true
 nsh-base.workspace = true
+nsh-engine.workspace = true
 nsh-gpu.workspace = true
+
+[build-dependencies]
+nsh-bundler.workspace = true
+nsh-base.workspace = true
+nsh-core.workspace = true
+nsh-js.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux.workspace = true

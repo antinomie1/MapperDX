@@ -20,12 +20,14 @@ pub use alpha::{
     parse_alpha_command, starts_alpha_command,
 };
 
-pub use document::{Difficulty, MaidataDocument};
+pub use document::{ChartMediaPaths, Difficulty, MaidataDocument, discover_chart_media};
 pub use geometry::{PadId, Vec2, button_angle_rad, button_pos, pad_center, pad_radius};
 pub use model::*;
 pub use parser::{ParseOptions, ParseOutput, parse_chart};
 pub use stats::{ChartStats, DensityBucket, compute_stats};
 pub use transform::{
-    MirrorAxis, cursor_to_time, format_chart_beats, mirror_chart_text, rotate_chart_text,
-    strip_alpha_syntax, time_to_cursor,
+    ChartBookmark, MirrorAxis, auto_complete_durations, cursor_to_time, extract_bookmarks,
+    format_chart_beats, mirror_chart_text, normalize_chart_text, normalize_fullwidth,
+    reset_to_lane_one, rotate_chart_text, selection_beat_summary, strip_alpha_syntax,
+    time_to_cursor,
 };

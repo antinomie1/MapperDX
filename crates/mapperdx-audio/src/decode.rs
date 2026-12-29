@@ -110,12 +110,17 @@ pub fn decode_audio_file(path: &Path) -> Result<AudioTrack, AudioError> {
         .codec_params
         .sample_rate
         .unwrap_or(DEFAULT_SAMPLE_RATE);
+    let est_samples = track
+        .codec_params
+        .n_frames
+        .map(|n| (n as usize).saturating_mul(2).min(64 * 1024 * 1024))
+        .unwrap_or(sample_rate as usize * 2 * 120);
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| AudioError::Decode(e.to_string()))?;
 
-    let mut stereo_samples = Vec::new();
+    let mut stereo_samples = Vec::with_capacity(est_samples);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
     loop {

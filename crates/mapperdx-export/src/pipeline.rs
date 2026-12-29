@@ -447,7 +447,7 @@ fn run_single_encode_attempt(
         let cpu = if used_gpu {
             None
         } else {
-            let atlas = SkinAtlas::load(
+            let atlas = SkinAtlas::load_cached(
                 player_cfg_t.skin_preset,
                 player_cfg_t.custom_skin_dir.as_deref(),
             );

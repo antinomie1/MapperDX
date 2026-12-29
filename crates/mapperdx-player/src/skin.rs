@@ -5,15 +5,16 @@
 //!   确保在 540 逻辑空间下保持 1:1 精确比例
 //! - 对需要预着色的街机判定特效（`touch_circle`、`touch_part_01/02`）进行预着色，并统一转换为 Premultiplied Alpha 供 `sprite.wgsl` 零暗边采样
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use image::imageops::FilterType;
 use image::{GenericImageView, RgbaImage};
-use serde::{Deserialize, Serialize};
 
 use crate::config::SkinPreset;
 
-/// 4096×4096 图集（pad = 8 防 Mipmap 渗色），完整容纳全部 140+ 真实贴图。
+/// 图集最大宽高上限（动态紧致打包，按实际需求收缩高度以显著缩短启动与显存上传耗时）。
 pub const ATLAS_W: u32 = 4096;
 pub const ATLAS_H: u32 = 4096;
 
@@ -574,6 +575,33 @@ fn tint_and_premultiply(mut raw: Vec<u8>, tint: Option<[f32; 3]>) -> Vec<u8> {
 }
 
 impl SkinAtlas {
+    /// 加载并按 `skin_key` 进程级缓存皮肤图集，避免重复解码与重复打包。
+    pub fn load_cached(preset: SkinPreset, custom_dir: Option<&Path>) -> Arc<Self> {
+        static CACHE: OnceLock<Mutex<HashMap<String, Arc<SkinAtlas>>>> = OnceLock::new();
+        let preset_name = match preset {
+            SkinPreset::Dx => "dx",
+            SkinPreset::Sd => "sd",
+        };
+        let key = format!(
+            "{}:{}",
+            preset_name,
+            custom_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(hit) = guard.get(&key)
+        {
+            return Arc::clone(hit);
+        }
+        let atlas = Arc::new(Self::load(preset, custom_dir));
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, Arc::clone(&atlas));
+        }
+        atlas
+    }
+
     /// 加载指定皮肤预设（DX/SD）与可选用户覆盖目录，将所有真实 PNG 打包进单张图集。
     pub fn load(preset: SkinPreset, custom_dir: Option<&Path>) -> Self {
         let assets_root = default_assets_root();
@@ -718,8 +746,58 @@ impl SkinAtlas {
             });
         decoded.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
 
-        let atlas_w = ATLAS_W;
-        let atlas_h = ATLAS_H;
+        // 两阶段紧致打包：先计算最小包围宽高（优先 2048 宽，超出则 4096 宽），大幅缩减内存与 Mipmap 生成耗时
+        let pad = 8u32;
+        type ShelfLayout = (u32, Vec<(usize, u32, u32)>);
+        let compute_layout = |try_w: u32| -> Option<ShelfLayout> {
+            let mut cx = 12u32;
+            let mut cy = 8u32;
+            let mut sh = 8u32;
+            let mut placed = Vec::with_capacity(decoded.len());
+            for (idx, (_, sw, h, _, _, _)) in decoded.iter().enumerate() {
+                if cx + *sw + pad > try_w {
+                    cx = pad;
+                    cy += sh + pad;
+                    sh = 0;
+                }
+                if cy + *h + pad > ATLAS_H {
+                    return None;
+                }
+                placed.push((idx, cx, cy));
+                cx += *sw + pad;
+                sh = sh.max(*h);
+            }
+            let used_h = (cy + sh + pad).next_power_of_two().clamp(512, ATLAS_H);
+            Some((used_h, placed))
+        };
+
+        let (atlas_w, atlas_h, placements) = if let Some((h, p)) = compute_layout(2048) {
+            (2048u32, h, p)
+        } else if let Some((h, p)) = compute_layout(ATLAS_W) {
+            (ATLAS_W, h, p)
+        } else {
+            // 极端自定义大图回退：按 ATLAS_W × ATLAS_H 尽力填充
+            let mut cx = 12u32;
+            let mut cy = 8u32;
+            let mut sh = 8u32;
+            let mut placed = Vec::with_capacity(decoded.len());
+            for (idx, (sprite, sw, h, _, _, _)) in decoded.iter().enumerate() {
+                if cx + *sw + pad > ATLAS_W {
+                    cx = pad;
+                    cy += sh + pad;
+                    sh = 0;
+                }
+                if cy + *h + pad > ATLAS_H {
+                    log::warn!("皮肤图集空间不足，跳过精灵 {:?}", sprite);
+                    continue;
+                }
+                placed.push((idx, cx, cy));
+                cx += *sw + pad;
+                sh = sh.max(*h);
+            }
+            (ATLAS_W, ATLAS_H, placed)
+        };
+
         let mut pixels = vec![0u8; (atlas_w * atlas_h * 4) as usize];
         let mut entries = vec![AtlasEntry::default(); SpriteId::COUNT];
 
@@ -742,22 +820,9 @@ impl SkinAtlas {
             loaded: true,
         };
 
-        let pad = 8u32;
-        let mut cur_x = 12u32;
-        let mut cur_y = 8u32;
-        let mut shelf_h = 8u32;
         let mut loaded_sprites = 0usize;
-
-        for (sprite, sw, sh, src_w, src_h, raw) in decoded {
-            if cur_x + sw + pad > atlas_w {
-                cur_x = pad;
-                cur_y += shelf_h + pad;
-                shelf_h = 0;
-            }
-            if cur_y + sh + pad > atlas_h {
-                log::warn!("皮肤图集空间不足，跳过精灵 {:?}", sprite);
-                continue;
-            }
+        for (idx, cur_x, cur_y) in placements {
+            let (sprite, sw, sh, src_w, src_h, ref raw) = decoded[idx];
             for row in 0..sh {
                 let src_off = (row * sw * 4) as usize;
                 let dst_off = (((cur_y + row) * atlas_w + cur_x) * 4) as usize;
@@ -799,51 +864,57 @@ impl SkinAtlas {
                 source_height: src_h,
                 loaded: true,
             };
-            cur_x += sw + pad;
-            shelf_h = shelf_h.max(sh);
             loaded_sprites += 1;
         }
 
-        // 加载 Modern Firework 彩球贴图（预乘透明通道：
-        // 强制 alpha=255 保留全辐射亮度供 Mipmap 模糊采样）
-        let firework_color_ball = assets_root
-            .as_ref()
-            .map(|r| r.join("fireworks/color_ball.png"))
-            .filter(|p| p.is_file())
-            .and_then(|p| image::open(p).ok())
-            .map(|img| {
-                let rgba = img.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                let mut raw = rgba.into_raw();
-                for px in raw.as_chunks_mut::<4>().0 {
-                    px[3] = 255;
-                }
-                BackgroundImage {
-                    width: w,
-                    height: h,
-                    rgba: raw,
-                }
+        // 并行加载 Modern + Standard 烟花贴图
+        let root = assets_root.as_deref();
+        let (firework_color_ball, standard_firework) = std::thread::scope(|scope| {
+            let h_ball = scope.spawn(move || {
+                root.map(|r| r.join("fireworks/color_ball.png"))
+                    .filter(|p| p.is_file())
+                    .and_then(|p| image::open(p).ok())
+                    .map(|img| {
+                        let rgba = img.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        let mut raw = rgba.into_raw();
+                        for px in raw.as_chunks_mut::<4>().0 {
+                            px[3] = 255;
+                        }
+                        BackgroundImage {
+                            width: w,
+                            height: h,
+                            rgba: raw,
+                        }
+                    })
             });
-
-        // 加载官机 Standard 烟花 4 张贴图（Premultiplied RGBA8）
-        let load_premul = |rel: &str| -> Option<BackgroundImage> {
-            let p = assets_root.as_ref()?.join(rel);
-            let img = image::open(p).ok()?.to_rgba8();
-            let (w, h) = img.dimensions();
-            Some(BackgroundImage {
-                width: w,
-                height: h,
-                rgba: tint_and_premultiply(img.into_raw(), None),
-            })
-        };
-        let standard_firework = (|| {
-            Some(StandardFireworkTextures {
-                star: load_premul("fireworks/standard/star.png")?,
-                rays: load_premul("fireworks/standard/rays.png")?,
-                ring_mask: load_premul("fireworks/standard/ring_mask.png")?,
-                ring_color: load_premul("fireworks/standard/ring_color.png")?,
-            })
-        })();
+            let load_premul = |rel: &'static str| {
+                scope.spawn(move || {
+                    let p = root?.join(rel);
+                    let img = image::open(p).ok()?.to_rgba8();
+                    let (w, h) = img.dimensions();
+                    Some(BackgroundImage {
+                        width: w,
+                        height: h,
+                        rgba: tint_and_premultiply(img.into_raw(), None),
+                    })
+                })
+            };
+            let h_star = load_premul("fireworks/standard/star.png");
+            let h_rays = load_premul("fireworks/standard/rays.png");
+            let h_mask = load_premul("fireworks/standard/ring_mask.png");
+            let h_col = load_premul("fireworks/standard/ring_color.png");
+            let ball = h_ball.join().ok().flatten();
+            let std_fw = (|| {
+                Some(StandardFireworkTextures {
+                    star: h_star.join().ok()??,
+                    rays: h_rays.join().ok()??,
+                    ring_mask: h_mask.join().ok()??,
+                    ring_color: h_col.join().ok()??,
+                })
+            })();
+            (ball, std_fw)
+        });
 
         Self {
             width: atlas_w,
@@ -925,55 +996,6 @@ pub fn default_assets_root() -> Option<PathBuf> {
     None
 }
 
-/// 自动查找内置 `assets/skin` 根目录。
-pub fn default_skin_root() -> Option<PathBuf> {
-    default_assets_root().map(|r| r.join("skin"))
-}
-
-/// 探测到的外部皮肤包元数据。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkinPackInfo {
-    pub name: String,
-    pub path: PathBuf,
-    pub has_tap: bool,
-    pub has_hold: bool,
-    pub has_star: bool,
-    pub has_slide: bool,
-    pub has_touch: bool,
-}
-
-/// 扫描指定皮肤根目录下的皮肤文件夹（至少包含 `tap.png`/`hold.png`/`star.png` 之一）。
-pub fn discover_skin_packs(root: &Path) -> Vec<SkinPackInfo> {
-    let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        let has_tap = p.join("tap.png").is_file();
-        let has_hold = p.join("hold.png").is_file();
-        let has_star = p.join("star.png").is_file();
-        let has_slide = p.join("slide.png").is_file();
-        let has_touch = p.join("touch.png").is_file();
-        if has_tap || has_hold || has_star {
-            found.push(SkinPackInfo {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                path: p,
-                has_tap,
-                has_hold,
-                has_star,
-                has_slide,
-                has_touch,
-            });
-        }
-    }
-    found.sort_by(|a, b| a.name.cmp(&b.name));
-    found
-}
-
 /// 加载曲目封面图片（PNG/JPEG）为 RGBA8 背景对象（自动限宽 1080px 保持轻量）。
 pub fn load_rgba_image(path: &Path) -> Result<BackgroundImage, String> {
     let mut img = image::open(path).map_err(|e| format!("读取图像失败: {e}"))?;
@@ -988,4 +1010,12 @@ pub fn load_rgba_image(path: &Path) -> Result<BackgroundImage, String> {
         height,
         rgba: rgba.into_raw(),
     })
+}
+
+/// 将 RGBA8 像素缓冲区保存为 PNG 文件（供封面与谱面帧截图导出复用）。
+pub fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let img = RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "图像尺寸与像素缓冲不匹配".to_owned())?;
+    img.save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| format!("保存 PNG 失败: {e}"))
 }
