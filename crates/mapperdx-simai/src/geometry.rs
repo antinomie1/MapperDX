@@ -610,20 +610,35 @@ fn peek_next_slidecode_point(rest: &[u8], fallback_end: Vec2) -> Vec2 {
     fallback_end
 }
 
+/// 展开 Wifi 终点覆盖的端点列表：中轨优先，外圈普通键与 Alpha D 区键均含左右相邻键。
+pub fn wifi_endpoints(end: SlideEndpoint) -> [Option<SlideEndpoint>; 3] {
+    match end {
+        SlideEndpoint::Button(lane) => [
+            Some(SlideEndpoint::Button(wrap_lane(lane as i32))),
+            Some(SlideEndpoint::Button(wrap_lane(lane as i32 - 1))),
+            Some(SlideEndpoint::Button(wrap_lane(lane as i32 + 1))),
+        ],
+        SlideEndpoint::DButton(lane) => [
+            Some(SlideEndpoint::DButton(wrap_lane(lane as i32))),
+            Some(SlideEndpoint::DButton(wrap_lane(lane as i32 - 1))),
+            Some(SlideEndpoint::DButton(wrap_lane(lane as i32 + 1))),
+        ],
+        SlideEndpoint::Touch(_) => [Some(end), None, None],
+    }
+}
+
 /// 为整条 `SlideTrack` 生成弧长均匀轨迹。
 /// 普通 Slide 返回 1 条轨迹；Wifi 返回 3 条（中、左、右）。
 pub fn sample_slide_track(track: &SlideTrack) -> Vec<SampledPath> {
     if track.is_wifi() {
         let seg = &track.segments[0];
         let start = endpoint_pos(seg.start);
-        let end_lane = seg.end.as_button().unwrap_or(5);
-        let left_lane = wrap_lane(end_lane as i32 - 1);
-        let right_lane = wrap_lane(end_lane as i32 + 1);
-        return [end_lane, left_lane, right_lane]
+        return wifi_endpoints(seg.end)
             .into_iter()
-            .map(|lane| {
+            .flatten()
+            .map(|ep| {
                 let mut pts = Vec::with_capacity(25);
-                push_line(&mut pts, start, button_pos(lane), 24);
+                push_line(&mut pts, start, endpoint_pos(ep), 24);
                 SampledPath::from_points(pts)
             })
             .collect();

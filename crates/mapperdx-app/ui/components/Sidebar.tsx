@@ -553,14 +553,6 @@ function DiagnosticsSection() {
         onChange={(v) => filter.set(v)}
       />
 
-      <If when={settings().enable_alpha_syntax}>
-        <SurfaceCard>
-          <Text class="text-[13px] text-muted-foreground">
-            {t("diag.alphaMuriDisabled")}
-          </Text>
-        </SurfaceCard>
-      </If>
-
       <If
         when={filtered().length > 0}
         else={

@@ -114,9 +114,6 @@ impl AppSettings {
         cfg.theme_id = normalize_theme_id(&cfg.theme_id).to_owned();
         cfg.locale = normalize_locale(&cfg.locale).to_owned();
         cfg.player.enable_alpha_effects = cfg.enable_alpha_syntax;
-        if cfg.enable_alpha_syntax {
-            cfg.player.show_muri_overlay = false;
-        }
         cfg
     }
 

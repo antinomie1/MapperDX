@@ -104,7 +104,6 @@ export const enUS: Record<string, string> = {
   "diag.filterAll": "All",
   "diag.filterSyntax": "Syntax",
   "diag.filterMuri": "Muri",
-  "diag.alphaMuriDisabled": "Muri detection is disabled in Alpha mode",
   "diag.clean": "No syntax or muri issues found",
   "diag.syntax": "Syntax",
   "diag.muri": "Muri",
@@ -211,7 +210,6 @@ export const enUS: Record<string, string> = {
 
   // Muri
   "muri.run": "Re-run",
-  "muri.disabledAlpha": "Muri detection is disabled in Alpha mode",
   "muri.count": "Muri",
   "muri.warning": "Warning",
   "muri.clean": "No muri or warnings",
