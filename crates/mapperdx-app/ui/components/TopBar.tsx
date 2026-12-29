@@ -205,7 +205,7 @@ export function TopBar() {
                 size="sm"
                 variant="ghost"
                 icon="folder"
-                label={t("project.openChart")}
+                label={t("project.openFolder")}
                 onPress={() => { void openFolderDialog(); }}
               />
               <ActionButton

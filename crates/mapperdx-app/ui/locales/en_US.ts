@@ -69,6 +69,7 @@ export const enUS: Record<string, string> = {
   "project.unsaved": "Unsaved",
   "project.none": "None",
   "project.openChart": "Open Chart",
+  "project.openFolder": "Open Folder",
   "project.loadAudio": "Load Audio",
   "project.loadCover": "Pick Cover",
   "project.save": "Save",

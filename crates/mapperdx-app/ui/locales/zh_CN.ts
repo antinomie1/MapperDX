@@ -69,6 +69,7 @@ export const zhCN: Record<string, string> = {
   "project.unsaved": "未保存",
   "project.none": "未加载",
   "project.openChart": "打开谱面",
+  "project.openFolder": "打开谱面文件夹",
   "project.loadAudio": "加载音频",
   "project.loadCover": "选择封面",
   "project.save": "保存",
