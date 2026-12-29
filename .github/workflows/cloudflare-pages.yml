@@ -91,10 +91,16 @@ jobs:
           host_src = host.read_text(encoding="utf-8")
           assets_target = 'const ASSETS_BASE = "../../assets";'
           wasm_target = "./dist/mapperdx_web_editor_bg.wasm"
+          glue_target = "./dist/mapperdx_web_editor.js"
+          nsh_target = "./dist/nsh.js"
           assert assets_target in host_src, f"未在 host.js 找到 {assets_target}"
           assert wasm_target in host_src, f"未在 host.js 找到 {wasm_target}"
+          assert host_src.count(glue_target) >= 2, f"未在 host.js 找到全部 {glue_target}"
+          assert nsh_target in host_src, f"未在 host.js 找到 {nsh_target}"
           host_src = host_src.replace(assets_target, 'const ASSETS_BASE = "./assets";', 1)
           host_src = host_src.replace(wasm_target, f"./dist/mapperdx_web_editor_bg.{h}.wasm", 1)
+          host_src = host_src.replace(glue_target, f"./dist/mapperdx_web_editor.js?v={h}")
+          host_src = host_src.replace(nsh_target, f"./dist/nsh.js?v={h}", 1)
           host.write_text(host_src, encoding="utf-8")
 
           idx = pathlib.Path("site/index.html")
@@ -106,9 +112,20 @@ jobs:
           idx.write_text(src, encoding="utf-8")
           PY
 
+          # 提供 404.html 以关闭 Cloudflare Pages 默认 SPA 回退，
+          # 避免缺失的 .wasm / 静态文件返回 HTTP 200 HTML 导致 CompileError
+          cat > site/404.html <<'HTML'
+          <!doctype html>
+          <html lang="zh-CN">
+          <head><meta charset="utf-8" /><title>404 Not Found</title></head>
+          <body><h1>404 Not Found</h1><a href="/">返回 MapperDX 编辑器</a></body>
+          </html>
+          HTML
+
+          # 不覆盖 Content-Type（Cloudflare Pages 原生按 .wasm 返回精确的 application/wasm），
+          # 避免任何异常响应被伪装成 application/wasm 触发流式编译错误
           cat > site/_headers <<'HEADERS'
           /dist/*.wasm
-            Content-Type: application/wasm
             Cache-Control: public, max-age=31536000, immutable
 
           /dist/*.js
@@ -121,10 +138,10 @@ jobs:
             Cache-Control: public, max-age=2592000
 
           /
-            Cache-Control: public, max-age=0, must-revalidate
+            Cache-Control: no-store
 
           /index.html
-            Cache-Control: public, max-age=0, must-revalidate
+            Cache-Control: no-store
 
           /host.js
             Cache-Control: public, max-age=0, must-revalidate
