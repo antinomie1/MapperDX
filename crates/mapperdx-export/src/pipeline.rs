@@ -1,19 +1,20 @@
 //! 零落盘流式管道视频导出管线（GPU/CPU 离屏渲染 -> 有界通道 -> FFmpeg 硬件/软件编码）。
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crossbeam_channel::bounded;
+use crossbeam_channel::{Receiver, Sender, bounded};
 use mapperdx_audio::{
     AudioTrack, SfxBank, build_sfx_events, mix_offline_pcm, write_wav_stereo_16,
 };
 use mapperdx_muri::MuriReport;
 use mapperdx_player::{
-    CpuChartRenderer, OffscreenGpuTarget, PlayerConfig, PreparedChart, SkinAtlas, evaluate_scene,
+    BackgroundImage, CpuChartRenderer, OffscreenGpuTarget, PlayerConfig, PreparedChart, SkinAtlas,
+    evaluate_scene, load_rgba_image,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -36,6 +37,118 @@ pub enum ExportError {
     FfmpegFailed { encoder: String, stderr: String },
     #[error("IO 错误: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// 视频导出画面比例预设（支持 `1:1 / 4:3 / 16:9 / 9:16`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VideoAspectRatio {
+    /// 1:1 正方形（经典街机盘面构图：720×720 / 1080×1080 / 1440×1440）
+    Square1x1,
+    /// 4:3 传统横屏（960×720 / 1440×1080 / 1920×1440）
+    Classic4x3,
+    /// 16:9 标准宽屏（1280×720 / 1920×1080 / 2560×1440）
+    Wide16x9,
+    /// 9:16 竖屏短视频（720×1280 / 1080×1920 / 1440×2560）
+    Vertical9x16,
+}
+
+/// 视频导出清晰度档位（720p / 1080p / 1440p）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VideoQualityTier {
+    P720,
+    P1080,
+    P1440,
+}
+
+impl VideoQualityTier {
+    pub const ALL: [Self; 3] = [Self::P720, Self::P1080, Self::P1440];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+        }
+    }
+
+    pub fn short_edge(self) -> u32 {
+        match self {
+            Self::P720 => 720,
+            Self::P1080 => 1080,
+            Self::P1440 => 1440,
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "720" | "720p" => Some(Self::P720),
+            "1080" | "1080p" => Some(Self::P1080),
+            "1440" | "1440p" | "2k" => Some(Self::P1440),
+            _ => None,
+        }
+    }
+}
+
+impl VideoAspectRatio {
+    pub const ALL: [Self; 4] = [
+        Self::Square1x1,
+        Self::Classic4x3,
+        Self::Wide16x9,
+        Self::Vertical9x16,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Square1x1 => "1:1",
+            Self::Classic4x3 => "4:3",
+            Self::Wide16x9 => "16:9",
+            Self::Vertical9x16 => "9:16",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1:1" | "1x1" | "square" => Some(Self::Square1x1),
+            "4:3" | "4x3" => Some(Self::Classic4x3),
+            "16:9" | "16x9" | "wide" => Some(Self::Wide16x9),
+            "9:16" | "9x16" | "vertical" | "portrait" => Some(Self::Vertical9x16),
+            _ => None,
+        }
+    }
+
+    /// 按清晰度档位换算精确偶数像素尺寸。
+    pub fn resolution_for(self, tier: VideoQualityTier) -> (u32, u32) {
+        let base = tier.short_edge();
+        match self {
+            Self::Square1x1 => (base, base),
+            Self::Classic4x3 => ((base * 4 / 3) & !1, base),
+            Self::Wide16x9 => ((base * 16 / 9) & !1, base),
+            Self::Vertical9x16 => (base, (base * 16 / 9) & !1),
+        }
+    }
+
+    /// 从任意 `(width, height)` 推断最匹配的比例与清晰度档位。
+    pub fn infer_from_dimensions(width: u32, height: u32) -> (Self, VideoQualityTier) {
+        let ratio = (width.max(1) as f64) / (height.max(1) as f64);
+        let aspect = if (ratio - 1.0).abs() < 0.12 {
+            Self::Square1x1
+        } else if (ratio - 4.0 / 3.0).abs() < 0.18 {
+            Self::Classic4x3
+        } else if ratio < 0.85 {
+            Self::Vertical9x16
+        } else {
+            Self::Wide16x9
+        };
+        let short = width.min(height);
+        let tier = if short <= 840 {
+            VideoQualityTier::P720
+        } else if short <= 1260 {
+            VideoQualityTier::P1080
+        } else {
+            VideoQualityTier::P1440
+        };
+        (aspect, tier)
+    }
 }
 
 /// 帧渲染后端策略。
@@ -71,6 +184,9 @@ pub struct VideoExportConfig {
     /// 是否对背景 PV 视频尝试硬件解码
     pub hw_decode_pv: bool,
     pub pv_video_path: Option<PathBuf>,
+    /// 可选静态背景图路径（如 `bg.jpg` / `bg.png`，无 PV 时生效）
+    #[serde(default)]
+    pub bg_image_path: Option<PathBuf>,
     pub output_path: PathBuf,
     pub ffmpeg_bin: String,
 }
@@ -92,6 +208,7 @@ impl Default for VideoExportConfig {
             sfx_volume: 0.75,
             hw_decode_pv: true,
             pv_video_path: None,
+            bg_image_path: None,
             output_path: PathBuf::from("output.mp4"),
             ffmpeg_bin: "ffmpeg".to_owned(),
         }
@@ -200,33 +317,50 @@ pub fn export_chart_video(
     let wav_path_opt = temp_wav_guard.as_ref().map(|g| g.0.as_path());
     let vaapi_node = probe.vaapi_render_node.as_deref();
 
-    // 2. 按候选优先级逐个尝试（硬件编码初始化失败时自动回退下一个或软件编码器）
+    // 2. 按候选优先级逐个尝试（硬件编码初始化失败时自动回退下一个或软件编码器；
+    //    VAAPI 首选 GPU 侧 scale_vaapi 零 CPU 色彩转换，若个别驱动不支持则自动回退多线程 CPU swscale）
     let mut last_err: Option<ExportError> = None;
     for enc in &candidates {
         if cancel.load(Ordering::Relaxed) {
             return Err(ExportError::Cancelled);
         }
-        match run_single_encode_attempt(
-            &prepared,
-            &player_cfg,
-            muri.as_ref(),
-            export_cfg,
-            enc,
-            vaapi_node,
-            wav_path_opt,
-            width,
-            height,
-            fps,
-            start_sec,
-            total_frames,
-            &cancel,
-            &mut on_progress,
-        ) {
-            Ok(result) => return Ok(result),
-            Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
-            Err(err) => {
-                log::warn!("编码器 {} 失败，尝试下一个候选: {}", enc.ffmpeg_name, err);
-                last_err = Some(err);
+        let vaapi_modes: &[bool] = if enc.requires_vaapi_upload {
+            &[true, false]
+        } else {
+            &[false]
+        };
+        for &vaapi_gpu_csc in vaapi_modes {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ExportError::Cancelled);
+            }
+            match run_single_encode_attempt(
+                &prepared,
+                &player_cfg,
+                muri.as_ref(),
+                export_cfg,
+                enc,
+                vaapi_node,
+                vaapi_gpu_csc,
+                wav_path_opt,
+                width,
+                height,
+                fps,
+                start_sec,
+                total_frames,
+                &cancel,
+                &mut on_progress,
+            ) {
+                Ok(result) => return Ok(result),
+                Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
+                Err(err) => {
+                    log::warn!(
+                        "编码器 {} (vaapi_gpu_csc={}) 失败，尝试回退: {}",
+                        enc.ffmpeg_name,
+                        vaapi_gpu_csc,
+                        err
+                    );
+                    last_err = Some(err);
+                }
             }
         }
     }
@@ -245,6 +379,7 @@ fn run_single_encode_attempt(
     export_cfg: &VideoExportConfig,
     enc: &DetectedEncoder,
     vaapi_node: Option<&str>,
+    vaapi_gpu_csc: bool,
     wav_path: Option<&Path>,
     width: u32,
     height: u32,
@@ -255,7 +390,16 @@ fn run_single_encode_attempt(
     on_progress: &mut impl FnMut(ExportProgress),
 ) -> Result<ExportResult, ExportError> {
     let start_instant = Instant::now();
-    let args = build_ffmpeg_args(export_cfg, enc, vaapi_node, wav_path, width, height, fps);
+    let args = build_ffmpeg_args(
+        export_cfg,
+        enc,
+        vaapi_node,
+        vaapi_gpu_csc,
+        wav_path,
+        width,
+        height,
+        fps,
+    );
 
     let mut child = Command::new(&export_cfg.ffmpeg_bin)
         .args(&args)
@@ -269,13 +413,23 @@ fn run_single_encode_attempt(
         .take()
         .ok_or_else(|| ExportError::Io(std::io::Error::other("无法获取 FFmpeg stdin 管道")))?;
 
-    // 启动渲染生产者线程（有界容量 4 帧，严格控制内存占用）
-    let (tx, rx) = bounded::<Vec<u8>>(4);
+    // 启动渲染生产者线程（有界容量 6 帧 + 缓冲复用池 + GPU 3 槽异步环形回读，完全消除每帧同步等待与堆分配）
+    const POOL_CAP: usize = 6;
+    let (tx, rx) = bounded::<Vec<u8>>(POOL_CAP);
+    let (free_tx, free_rx) = bounded::<Vec<u8>>(POOL_CAP);
+    let frame_bytes = (width * height * 4) as usize;
+    for _ in 0..POOL_CAP {
+        let _ = free_tx.send(vec![0u8; frame_bytes]);
+    }
     let prepared_t = Arc::clone(prepared);
     let player_cfg_t = player_cfg.clone();
     let muri_t = muri.cloned();
     let cancel_t = Arc::clone(cancel);
     let backend_pref = export_cfg.render_backend;
+    let ffmpeg_bin_t = export_cfg.ffmpeg_bin.clone();
+    let hw_decode_pv = export_cfg.hw_decode_pv;
+    let pv_path_t = export_cfg.pv_video_path.clone();
+    let bg_path_t = export_cfg.bg_image_path.clone();
 
     let render_handle = std::thread::spawn(move || -> bool {
         let mut gpu = match backend_pref {
@@ -299,22 +453,91 @@ fn run_single_encode_attempt(
             );
             Some(CpuChartRenderer::new(atlas))
         };
-        let frame_bytes = (width * height * 4) as usize;
 
-        for f in 0..total_frames {
-            if cancel_t.load(Ordering::Relaxed) {
-                break;
+        // 优先启动独立线程异步流式解码背景 PV 视频（精确按目标比例铺满）；否则加载静态背景图
+        let mut pv_decoder = pv_path_t
+            .as_deref()
+            .filter(|p| p.is_file())
+            .and_then(|p| {
+                PvFrameDecoder::spawn(&ffmpeg_bin_t, p, start_sec, fps, width, height, hw_decode_pv)
+            });
+        let static_bg = if pv_decoder.is_none() {
+            bg_path_t
+                .as_deref()
+                .filter(|p| p.is_file())
+                .and_then(|p| load_rgba_image(p).ok())
+        } else {
+            None
+        };
+        if let Some(target) = gpu.as_mut() {
+            let chart_dir = bg_path_t
+                .as_deref()
+                .or(pv_path_t.as_deref())
+                .and_then(|p| p.parent());
+            target.set_chart_dir(chart_dir);
+            if let Some(bg) = static_bg.as_ref() {
+                target.set_background(Some(bg));
             }
-            let t = start_sec + (f as f64 / fps as f64);
-            let scene = evaluate_scene(&prepared_t, t, &player_cfg_t, muri_t.as_deref(), None);
-            let mut rgba = Vec::with_capacity(frame_bytes);
-            if let Some(target) = gpu.as_mut() {
-                target.render_to_rgba(&scene, &mut rgba);
-            } else if let Some(cpu_r) = cpu.as_ref() {
+        }
+
+        if let Some(target) = gpu.as_mut() {
+            let depth = target.pipeline_depth();
+            let mut pipe_closed = false;
+            for f in 0..total_frames {
+                if cancel_t.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(dec) = pv_decoder.as_mut()
+                    && let Some(bg_img) = dec.next_frame()
+                {
+                    target.set_background(Some(&bg_img));
+                    dec.recycle(bg_img);
+                }
+                let t = start_sec + (f as f64 / fps as f64);
+                let scene = evaluate_scene(&prepared_t, t, &player_cfg_t, muri_t.as_deref(), None);
+                target.submit_frame(&scene);
+
+                // 当 GPU 在途槽位已满，立即取回最早完成的一帧并推给 FFmpeg（与 GPU 渲染新帧并行）
+                if target.in_flight_count() >= depth {
+                    let mut rgba = free_rx
+                        .recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(frame_bytes));
+                    if target.pop_ready_frame(&mut rgba) && tx.send(rgba).is_err() {
+                        pipe_closed = true;
+                        break;
+                    }
+                }
+            }
+            // 排空剩余在途帧
+            if !pipe_closed && !cancel_t.load(Ordering::Relaxed) {
+                while target.in_flight_count() > 0 {
+                    let mut rgba = free_rx
+                        .recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(frame_bytes));
+                    if !target.pop_ready_frame(&mut rgba) || tx.send(rgba).is_err() {
+                        break;
+                    }
+                }
+            } else {
+                let mut discard = Vec::new();
+                while target.in_flight_count() > 0 {
+                    let _ = target.pop_ready_frame(&mut discard);
+                }
+            }
+        } else if let Some(cpu_r) = cpu.as_ref() {
+            for f in 0..total_frames {
+                if cancel_t.load(Ordering::Relaxed) {
+                    break;
+                }
+                let t = start_sec + (f as f64 / fps as f64);
+                let scene = evaluate_scene(&prepared_t, t, &player_cfg_t, muri_t.as_deref(), None);
+                let mut rgba = free_rx
+                    .recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(frame_bytes));
                 cpu_r.render_to_rgba(width, height, &scene, &mut rgba);
-            }
-            if tx.send(rgba).is_err() {
-                break;
+                if tx.send(rgba).is_err() {
+                    break;
+                }
             }
         }
         used_gpu
@@ -331,6 +554,7 @@ fn run_single_encode_attempt(
             pipe_broken = true;
             break;
         }
+        let _ = free_tx.try_send(rgba);
         written_frames += 1;
         if written_frames == 1 || written_frames.is_multiple_of(10) || written_frames == total_frames {
             let elapsed = start_instant.elapsed().as_secs_f64().max(1e-4);
@@ -372,16 +596,207 @@ fn run_single_encode_attempt(
     })
 }
 
+/// 后台异步预读 PV 解码器：按目标画布精确比例解码，独立线程预读 + 缓冲池复用，零阻塞 GPU 渲染。
+struct PvFrameDecoder {
+    rx: Receiver<BackgroundImage>,
+    free_tx: Sender<BackgroundImage>,
+    stop: Arc<AtomicBool>,
+    reader_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PvFrameDecoder {
+    fn compute_pv_dimensions(stage_w: u32, stage_h: u32) -> (u32, u32) {
+        // 严格保持目标画布宽高比（1:1 / 4:3 / 16:9 / 9:16），消除宽屏 PV 被裁成方图再二次放大的问题；
+        // 长边上限 1440px，兼顾 1440p 清晰度与低 PCIe 上传带宽。
+        let max_long = 1440.0_f64;
+        let sw = stage_w.max(256) as f64;
+        let sh = stage_h.max(256) as f64;
+        let long = sw.max(sh);
+        let scale = if long > max_long { max_long / long } else { 1.0 };
+        let pw = (((sw * scale).round() as u32).max(256) & !1).max(2);
+        let ph = (((sh * scale).round() as u32).max(256) & !1).max(2);
+        (pw, ph)
+    }
+
+    fn spawn(
+        ffmpeg_bin: &str,
+        pv_path: &Path,
+        start_sec: f64,
+        fps: u32,
+        stage_w: u32,
+        stage_h: u32,
+        hw_decode: bool,
+    ) -> Option<Self> {
+        let (pw, ph) = Self::compute_pv_dimensions(stage_w, stage_h);
+        let filter_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6);
+        let mut spawned: Option<Child> = None;
+        for try_hw in [hw_decode, false] {
+            if !hw_decode && try_hw {
+                continue;
+            }
+            let mut args: Vec<String> = vec![
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-threads".into(),
+                "0".into(),
+                "-filter_threads".into(),
+                filter_threads.to_string(),
+            ];
+            if try_hw {
+                args.extend(["-hwaccel".into(), "auto".into()]);
+            }
+            if start_sec > 0.001 {
+                args.extend(["-ss".into(), format!("{start_sec:.6}")]);
+            }
+            args.extend([
+                "-i".into(),
+                pv_path.to_string_lossy().into_owned(),
+                "-vf".into(),
+                format!(
+                    "fps={fps},scale={pw}:{ph}:force_original_aspect_ratio=increase,crop={pw}:{ph},format=rgba"
+                ),
+                "-f".into(),
+                "rawvideo".into(),
+                "-pix_fmt".into(),
+                "rgba".into(),
+                "pipe:1".into(),
+            ]);
+            if let Ok(child) = Command::new(ffmpeg_bin)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                spawned = Some(child);
+                break;
+            }
+        }
+        let mut child = spawned?;
+        let mut stdout = child.stdout.take()?;
+
+        let (tx, rx) = bounded::<BackgroundImage>(4);
+        let (free_tx, free_rx) = bounded::<BackgroundImage>(4);
+        let frame_bytes = (pw * ph * 4) as usize;
+        for _ in 0..4 {
+            let _ = free_tx.send(BackgroundImage {
+                width: pw,
+                height: ph,
+                rgba: vec![0u8; frame_bytes],
+            });
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+
+        let reader_handle = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                let Ok(mut img) = free_rx.recv() else {
+                    break;
+                };
+                if stop_t.load(Ordering::Relaxed) {
+                    break;
+                }
+                if stdout.read_exact(&mut img.rgba).is_err() {
+                    break;
+                }
+                if tx.send(img).is_err() {
+                    break;
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+
+        Some(Self {
+            rx,
+            free_tx,
+            stop,
+            reader_handle: Some(reader_handle),
+        })
+    }
+
+    fn next_frame(&mut self) -> Option<BackgroundImage> {
+        self.rx.recv().ok()
+    }
+
+    fn recycle(&self, img: BackgroundImage) {
+        let _ = self.free_tx.try_send(img);
+    }
+}
+
+impl Drop for PvFrameDecoder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // 丢弃接收端唤醒可能阻塞在 send 的读线程
+        while self.rx.try_recv().is_ok() {}
+        if let Some(h) = self.reader_handle.take() {
+            // 放入一个哨兵唤醒可能阻塞在 free_rx.recv 的线程
+            let _ = self.free_tx.try_send(BackgroundImage {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            });
+            let _ = h.join();
+        }
+    }
+}
+
+/// 按分辨率、帧率、画质参数 (CRF) 与编码格式计算合理的目标码率与 VBV 峰值上限（kbps）。
+/// 防止硬件编码器在无码率约束的 CQP 模式下对 1440p/4K 60fps 导出产生数 GB 异常体积。
+fn recommended_bitrate_kbps(
+    width: u32,
+    height: u32,
+    fps: u32,
+    crf: u32,
+    codec: VideoCodec,
+) -> (u32, u32) {
+    let pps = (width as f64) * (height as f64) * (fps as f64);
+    let ref_pps = 1920.0 * 1080.0 * 60.0;
+    let res_scale = (pps / ref_pps).max(0.05).powf(0.82);
+    let crf_clamped = crf.clamp(10, 36) as f64;
+    let quality_scale = 2.0_f64.powf((20.0 - crf_clamped) / 6.0);
+    let codec_factor = match codec {
+        VideoCodec::H264 => 1.0,
+        VideoCodec::H265 => 0.72,
+        VideoCodec::Vp9 => 0.70,
+        VideoCodec::Av1 => 0.62,
+        VideoCodec::Gif => 1.0,
+    };
+    let target = (10_000.0 * res_scale * quality_scale * codec_factor).round() as u32;
+    let target = target.clamp(1_500, 48_000);
+    let maxrate = ((target as f64 * 1.6).round() as u32).clamp(2_500, 68_000);
+    (target, maxrate)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_ffmpeg_args(
     cfg: &VideoExportConfig,
     enc: &DetectedEncoder,
     vaapi_node: Option<&str>,
+    vaapi_gpu_csc: bool,
     wav_path: Option<&Path>,
     width: u32,
     height: u32,
     fps: u32,
 ) -> Vec<String> {
-    let mut args: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
+    let filter_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-threads".into(),
+        "0".into(),
+        "-filter_threads".into(),
+        filter_threads.to_string(),
+    ];
 
     if enc.requires_vaapi_upload
         && let Some(node) = vaapi_node
@@ -410,51 +825,174 @@ fn build_ffmpeg_args(
         args.extend(["-i".into(), wav.to_string_lossy().into_owned()]);
     }
 
-    // 可选背景 PV 输入（支持硬解 `-hwaccel auto` 或软解）
-    let has_pv = cfg
-        .pv_video_path
-        .as_ref()
-        .is_some_and(|p| p.is_file());
-    if has_pv && let Some(pv) = &cfg.pv_video_path {
-        if cfg.hw_decode_pv {
-            args.extend(["-hwaccel".into(), "auto".into()]);
-        }
-        args.extend(["-i".into(), pv.to_string_lossy().into_owned()]);
-    }
-
     // 显式映射音视频轨
     args.extend(["-map".into(), "0:v:0".into()]);
     if let Some(aidx) = audio_input_idx {
         args.extend(["-map".into(), format!("{aidx}:a:0")]);
     }
 
-    // 视频编码器与像素格式参数
+    let (auto_target_kbps, auto_maxrate_kbps) =
+        recommended_bitrate_kbps(width, height, fps, cfg.crf, enc.codec);
+    let (target_kbps, maxrate_kbps) = if let Some(kbps) = cfg.bitrate_kbps {
+        let k = kbps.clamp(500, 100_000);
+        (k, (k.saturating_mul(3) / 2).max(k + 1_000))
+    } else {
+        (auto_target_kbps, auto_maxrate_kbps)
+    };
+    let bufsize_kbps = maxrate_kbps.saturating_mul(2);
+    let gop = (fps * 2).max(30);
+
+    // 视频编码器与像素格式、码率控制参数
     args.extend(["-c:v".into(), enc.ffmpeg_name.clone()]);
     if enc.requires_vaapi_upload {
-        args.extend(["-vf".into(), "format=nv12,hwupload".into()]);
-        if let Some(kbps) = cfg.bitrate_kbps {
-            args.extend(["-b:v".into(), format!("{kbps}k")]);
+        // VAAPI 首选 GPU 侧 scale_vaapi 零 CPU RGB->NV12 转换（bt709 标准范围 yuv420p）+ 无 B 帧低延迟管线
+        let vf = if vaapi_gpu_csc {
+            "hwupload,scale_vaapi=format=nv12:out_color_matrix=bt709:out_range=tv"
         } else {
-            args.extend(["-qp".into(), cfg.crf.clamp(12, 40).to_string()]);
-        }
+            "format=nv12,hwupload"
+        };
+        args.extend([
+            "-vf".into(),
+            vf.into(),
+            "-rc_mode".into(),
+            "VBR".into(),
+            "-b:v".into(),
+            format!("{target_kbps}k"),
+            "-maxrate".into(),
+            format!("{maxrate_kbps}k"),
+            "-bufsize".into(),
+            format!("{bufsize_kbps}k"),
+            "-g".into(),
+            gop.to_string(),
+            "-bf".into(),
+            "0".into(),
+        ]);
     } else if enc.codec == VideoCodec::Gif {
         args.extend([
             "-vf".into(),
             "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse".into(),
         ]);
     } else {
-        args.extend(["-pix_fmt".into(), "yuv420p".into()]);
-        if let Some(kbps) = cfg.bitrate_kbps {
-            args.extend(["-b:v".into(), format!("{kbps}k")]);
-        } else if !enc.is_hardware {
-            args.extend(["-crf".into(), cfg.crf.clamp(12, 42).to_string()]);
+        args.extend(["-pix_fmt".into(), "yuv420p".into(), "-g".into(), gop.to_string()]);
+        if cfg.bitrate_kbps.is_some() {
+            args.extend([
+                "-b:v".into(),
+                format!("{target_kbps}k"),
+                "-maxrate".into(),
+                format!("{maxrate_kbps}k"),
+                "-bufsize".into(),
+                format!("{bufsize_kbps}k"),
+            ]);
             if enc.ffmpeg_name == "libx264" || enc.ffmpeg_name == "libx265" {
-                args.extend(["-preset".into(), "medium".into()]);
+                args.extend(["-preset".into(), "fast".into()]);
+            } else if enc.ffmpeg_name.contains("nvenc") {
+                args.extend([
+                    "-rc".into(),
+                    "vbr".into(),
+                    "-preset".into(),
+                    "p4".into(),
+                    "-bf".into(),
+                    "0".into(),
+                ]);
+            }
+        } else if !enc.is_hardware {
+            let crf = cfg.crf.clamp(12, 42);
+            if enc.ffmpeg_name == "libx264" || enc.ffmpeg_name == "libx265" {
+                args.extend([
+                    "-crf".into(),
+                    crf.to_string(),
+                    "-preset".into(),
+                    "fast".into(),
+                    "-maxrate".into(),
+                    format!("{maxrate_kbps}k"),
+                    "-bufsize".into(),
+                    format!("{bufsize_kbps}k"),
+                ]);
+            } else if enc.ffmpeg_name == "libvpx-vp9" {
+                args.extend([
+                    "-crf".into(),
+                    crf.to_string(),
+                    "-b:v".into(),
+                    "0".into(),
+                    "-maxrate".into(),
+                    format!("{maxrate_kbps}k"),
+                    "-deadline".into(),
+                    "good".into(),
+                    "-cpu-used".into(),
+                    "4".into(),
+                    "-row-mt".into(),
+                    "1".into(),
+                ]);
+            } else if enc.ffmpeg_name == "libsvtav1" {
+                args.extend([
+                    "-crf".into(),
+                    crf.saturating_add(6).clamp(18, 50).to_string(),
+                    "-preset".into(),
+                    "7".into(),
+                ]);
+            } else if enc.ffmpeg_name == "libaom-av1" {
+                args.extend([
+                    "-crf".into(),
+                    crf.saturating_add(6).clamp(18, 50).to_string(),
+                    "-b:v".into(),
+                    "0".into(),
+                    "-cpu-used".into(),
+                    "6".into(),
+                    "-row-mt".into(),
+                    "1".into(),
+                ]);
             }
         } else if enc.ffmpeg_name.contains("nvenc") {
-            args.extend(["-cq".into(), cfg.crf.clamp(12, 40).to_string(), "-preset".into(), "p4".into()]);
+            args.extend([
+                "-rc".into(),
+                "vbr".into(),
+                "-cq".into(),
+                cfg.crf.clamp(12, 40).to_string(),
+                "-b:v".into(),
+                "0".into(),
+                "-maxrate".into(),
+                format!("{maxrate_kbps}k"),
+                "-bufsize".into(),
+                format!("{bufsize_kbps}k"),
+                "-preset".into(),
+                "p4".into(),
+                "-bf".into(),
+                "0".into(),
+            ]);
+        } else if enc.ffmpeg_name.contains("qsv") {
+            args.extend([
+                "-global_quality".into(),
+                cfg.crf.clamp(14, 40).to_string(),
+                "-maxrate".into(),
+                format!("{maxrate_kbps}k"),
+                "-bufsize".into(),
+                format!("{bufsize_kbps}k"),
+            ]);
+        } else if enc.ffmpeg_name.contains("amf") {
+            args.extend([
+                "-rc".into(),
+                "vbr_peak".into(),
+                "-b:v".into(),
+                format!("{target_kbps}k"),
+                "-maxrate".into(),
+                format!("{maxrate_kbps}k"),
+            ]);
         } else if enc.ffmpeg_name.contains("videotoolbox") {
-            args.extend(["-q:v".into(), (100u32.saturating_sub(cfg.crf * 2)).clamp(30, 85).to_string()]);
+            args.extend([
+                "-q:v".into(),
+                (100u32.saturating_sub(cfg.crf * 2)).clamp(30, 85).to_string(),
+                "-maxrate".into(),
+                format!("{maxrate_kbps}k"),
+            ]);
+        } else {
+            args.extend([
+                "-b:v".into(),
+                format!("{target_kbps}k"),
+                "-maxrate".into(),
+                format!("{maxrate_kbps}k"),
+                "-bufsize".into(),
+                format!("{bufsize_kbps}k"),
+            ]);
         }
     }
 

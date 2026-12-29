@@ -1,169 +1,178 @@
-// MapperDX 预乘 Alpha + 真硬件加法辉光精灵着色器（精确线性光色彩空间，零发灰零黑边）
+// 精灵渲染着色器（4-sample 抗锯齿采样与多效果合成）。
+// - 逻辑画布坐标（540×540，中心 0,0，Y 向下，顺时针角 rot_rad）精准投影至 NDC
+// - 4-sample rotated-grid footprint supersampling (`fwidth(uv) * 0.25`) 消除小音符与旋转箭头锯齿
+// - 精确还原 BreakAnimate / HoldShine / MineGray / NoteColorTint / ExOverlay / ArcClip(TouchHold 进度弧)
 
-struct Uniforms {
-    // [scale_x, scale_y, zoom, rotate_rad]
-    transform: vec4<f32>,
-    // [move_x, move_y, flip_x, time_sec]
-    view_extra: vec4<f32>,
+struct FrameUniforms {
+    // [viewport_w, viewport_h, layout_square_scale, anim_wave]
+    params: vec4<f32>,
+    // 2×3 仿射盘面变换矩阵（540 逻辑空间，支持 MOVE / ROTATE / FLIP）
+    xform_row0: vec4<f32>,
+    xform_row1: vec4<f32>,
 };
 
-@group(0) @binding(0)
-var<uniform> u: Uniforms;
-
-@group(0) @binding(1)
-var atlas_tex: texture_2d<f32>;
-
-@group(0) @binding(2)
-var atlas_samp: sampler;
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+@group(0) @binding(1) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(2) var atlas_sampler: sampler;
 
 struct InstanceIn {
-    @location(0) pos: vec2<f32>,
-    @location(1) half_size: vec2<f32>,
-    @location(2) uv_rect: vec4<f32>,
+    // [cx, cy, width, height] (540 logical units, center=0, Y down)
+    @location(0) rect: vec4<f32>,
+    // [u0, v0, u1, v1] (normalized atlas UV)
+    @location(1) uv_rect: vec4<f32>,
+    // [rot_rad, opacity, effect_id, extra]
+    // effect_id: 0=None, 1=HoldShine, 2=BreakAnimate, 3=MineGray, 4=NoteColorTint, 5=ExOverlay, 6=ArcClip
+    @location(2) xform: vec4<f32>,
+    // [tint_r, tint_g, tint_b, 1.0]
     @location(3) tint: vec4<f32>,
-    @location(4) extra: vec4<f32>,
-    @location(5) rotation: f32,
-    @location(6) flags: u32,
 };
 
 struct VsOut {
-    @builtin(position) clip_pos: vec4<f32>,
+    @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) local: vec2<f32>,
-    @location(2) tint: vec4<f32>,
-    @location(3) extra: vec4<f32>,
-    @location(4) @interpolate(flat) flags: u32,
+    @location(1) local_uv: vec2<f32>,
+    @location(2) opacity: f32,
+    @location(3) effect_id: f32,
+    @location(4) extra: f32,
+    @location(5) tint: vec3<f32>,
 };
 
-const TAU: f32 = 6.28318530;
-
-fn srgb_to_linear_channel(c: f32) -> f32 {
-    if (c <= 0.04045) {
-        return c / 12.92;
-    }
-    return pow((c + 0.055) / 1.055, 2.4);
-}
-
-fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        srgb_to_linear_channel(max(rgb.r, 0.0)),
-        srgb_to_linear_channel(max(rgb.g, 0.0)),
-        srgb_to_linear_channel(max(rgb.b, 0.0)),
-    );
-}
-
 @vertex
-fn vs_main(
-    @builtin(vertex_index) vid: u32,
-    inst: InstanceIn,
-) -> VsOut {
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0, -1.0),
-        vec2<f32>( 1.0,  1.0),
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0,  1.0),
-        vec2<f32>(-1.0,  1.0),
+fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceIn) -> VsOut {
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(-0.5, -0.5),
+        vec2<f32>( 0.5, -0.5),
+        vec2<f32>(-0.5,  0.5),
+        vec2<f32>( 0.5, -0.5),
+        vec2<f32>( 0.5,  0.5),
+        vec2<f32>(-0.5,  0.5),
     );
-    let corner = corners[vid];
+    var uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
 
-    let c = cos(inst.rotation);
-    let s = sin(inst.rotation);
-    let scaled = corner * inst.half_size;
+    let q = quad[vid];
+    let luv = uvs[vid];
+    let local = q * inst.rect.zw;
+
+    // 顺时针旋转（Y 向下逻辑空间）
+    let c = cos(inst.xform.x);
+    let s = sin(inst.xform.x);
     let rotated = vec2<f32>(
-        scaled.x * c - scaled.y * s,
-        scaled.x * s + scaled.y * c,
+        local.x * c - local.y * s,
+        local.x * s + local.y * c,
     );
-    var p = inst.pos + rotated;
+    let world = inst.rect.xy + rotated;
+    let tx = frame.xform_row0.x * world.x + frame.xform_row0.y * world.y + frame.xform_row0.z;
+    let ty = frame.xform_row1.x * world.x + frame.xform_row1.y * world.y + frame.xform_row1.z;
 
-    if (u.view_extra.z > 0.5) {
-        p.x = -p.x;
-    }
-    p = p * u.transform.z;
-    let vc = cos(u.transform.w);
-    let vs = sin(u.transform.w);
-    p = vec2<f32>(p.x * vc - p.y * vs, p.x * vs + p.y * vc);
-    p = p + u.view_extra.xy;
-
-    let clip = vec2<f32>(p.x * u.transform.x, -p.y * u.transform.y);
-    let t_uv = corner * 0.5 + vec2<f32>(0.5, 0.5);
-    let uv = vec2<f32>(
-        mix(inst.uv_rect.x, inst.uv_rect.z, t_uv.x),
-        mix(inst.uv_rect.y, inst.uv_rect.w, t_uv.y),
+    let vp = max(frame.params.xy, vec2<f32>(1.0));
+    let play_side = min(vp.x, vp.y) * frame.params.z;
+    let ndc = vec2<f32>(
+        (tx / 270.0) * (play_side / vp.x),
+        -(ty / 270.0) * (play_side / vp.y),
     );
 
     var out: VsOut;
-    out.clip_pos = vec4<f32>(clip, 0.0, 1.0);
-    out.uv = uv;
-    out.local = corner;
-    out.tint = inst.tint;
-    out.extra = inst.extra;
-    out.flags = inst.flags;
+    out.pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, luv);
+    out.local_uv = luv;
+    out.opacity = inst.xform.y;
+    out.effect_id = inst.xform.z;
+    out.extra = inst.xform.w;
+    out.tint = inst.tint.rgb;
     return out;
+}
+
+// 4-sample 旋转网格足迹超采样（消除重度缩小时的锯齿）
+fn sample_footprint_average(uv: vec2<f32>) -> vec4<f32> {
+    let r = fwidth(uv) * 0.25;
+    let c0 = textureSample(atlas_tex, atlas_sampler, uv + vec2<f32>( r.x,  r.y));
+    let c1 = textureSample(atlas_tex, atlas_sampler, uv + vec2<f32>(-r.x,  r.y));
+    let c2 = textureSample(atlas_tex, atlas_sampler, uv + vec2<f32>( r.x, -r.y));
+    let c3 = textureSample(atlas_tex, atlas_sampler, uv + vec2<f32>(-r.x, -r.y));
+    return (c0 + c1 + c2 + c3) * 0.25;
+}
+
+// 保留白边与暗廓的音符染色（NoteColorTint）
+fn tint_note(original: vec3<f32>, dst_col: vec3<f32>) -> vec3<f32> {
+    let value = max(original.r, max(original.g, original.b));
+    let sat = 1.0 - min(original.r, min(original.g, original.b)) / max(value, 0.0001);
+    let level = max(dst_col.r, max(dst_col.g, dst_col.b));
+    let chroma = 1.0 - min(dst_col.r, min(dst_col.g, dst_col.b)) / max(level, 0.0001);
+    let luma = dot(original, vec3<f32>(0.299, 0.587, 0.114));
+    let guard = smoothstep(0.04, 0.16, value);
+    let detail = 0.35 * (1.0 - level);
+    let brightness = clamp(value * level + detail * (value - 0.5), 0.0, 1.0);
+    let hue = mix(vec3<f32>(1.0), dst_col / max(level, 0.0001), sat);
+    let tinted = mix(original, hue * brightness, guard * smoothstep(0.05, 0.25, sat));
+    let grey = clamp(luma * level * 2.0 + detail * (luma - 0.5), 0.0, 1.0);
+    return mix(mix(original, vec3<f32>(grey), guard), tinted, smoothstep(0.05, 0.20, chroma));
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // atlas_tex 为 Rgba8UnormSrgb，硬件采样已自动转为精确线性光
-    var tex = textureSample(atlas_tex, atlas_samp, in.uv);
-
-    // bit5 (32): 黑底发光贴图（TouchEffparts_01/02）亮度转透明通道
-    if ((in.flags & 32u) != 0u) {
-        let lum = max(tex.r, max(tex.g, tex.b));
-        let alpha_l = pow(clamp(lum, 0.0, 1.0), 0.45) * tex.a;
-        tex = vec4<f32>(tex.rgb / max(lum, 0.001), alpha_l);
-    }
-
-    // sRGB tint 转为线性光，确保深黑/糖果色/金色完全零失真
-    let lin_tint = srgb_to_linear(in.tint.rgb);
-    var col = tex.rgb * lin_tint;
-    var alpha = tex.a * in.tint.a;
-
-    // bit0 (1): 抗锯齿圆形遮罩
-    if ((in.flags & 1u) != 0u) {
-        let r = length(in.local);
-        let fw = max(fwidth(r), 0.006);
-        alpha = alpha * (1.0 - smoothstep(1.0 - fw, 1.0 + fw, r));
-    }
-
-    // bit3 (8): TouchHold 顺时针扇形进度裁切（12 点钟方向顺时针 0..1）
-    if ((in.flags & 8u) != 0u) {
-        let progress = clamp(in.extra.x, 0.0, 1.0);
-        let ang = atan2(in.local.x, -in.local.y);
-        let norm_ang = select(ang, ang + TAU, ang < 0.0) / TAU;
-        let fw = 0.008;
-        let arc_mask = 1.0 - smoothstep(progress - fw, progress + fw, norm_ang);
-        alpha = alpha * select(arc_mask, 1.0, progress >= 0.999);
-    }
-
-    // bit4 (16): 官机花火内圆扩散挖空 + 外缘柔和羽化
-    if ((in.flags & 16u) != 0u) {
-        let r = length(in.local);
-        let hole = in.extra.x;
-        let outer_fade = 1.0 - smoothstep(0.80, 1.00, r);
-        let inner_cut = smoothstep(hole - 0.10, hole + 0.16, r);
-        alpha = alpha * outer_fade * inner_cut;
-    }
-
-    // bit2 (4): 官机 Break 金白扫光动画
-    if ((in.flags & 4u) != 0u) {
-        let phase = fract(u.view_extra.w * 1.85);
-        let band_pos = -1.6 + phase * 3.2;
-        let diag = in.local.x * 0.7 + in.local.y * 0.7;
-        let sheen = exp(-pow((diag - band_pos) * 3.6, 2.0));
-        let pulse = 0.06 + 0.05 * sin(u.view_extra.w * 14.0);
-        col = col + vec3<f32>(1.0, 0.78, 0.25) * (sheen * 0.42 + pulse);
-    }
-
-    if (alpha <= 0.002) {
+    if (in.opacity <= 0.0005) {
         discard;
     }
 
-    // 预乘 Alpha 输出（配 BlendFactor::One / OneMinusSrcAlpha）：
-    // - 普通精灵：vec4(col * alpha, alpha) -> 精确标准 Over 混合，零黑边零发灰
-    // - 真加法发光（bit1）：vec4(col * alpha, 0.0) -> 硬件纯加法辉光，Hex/Break/Touch星爆/花火炫丽通透！
-    if ((in.flags & 2u) != 0u) {
-        return vec4<f32>(col * alpha, 0.0);
+    // 必须在任何非均匀分支之前完成带导数的纹素采样
+    let texel = sample_footprint_average(in.uv);
+    let eff = i32(floor(in.effect_id + 0.5));
+
+    // TouchHold 12 点钟方向顺时针扇形裁切
+    var arc_cov = 1.0;
+    if (eff == 6) {
+        let p = in.local_uv - vec2<f32>(0.5, 0.5);
+        // local_uv: (0.5, 0.0) 为 12 点钟（上方），(1.0, 0.5) 为 3 点钟（右方）
+        // 顺时针角度 [0, 1): 12点=0, 3点=0.25, 6点=0.5, 9点=0.75
+        let ang = atan2(p.x, -p.y);
+        let cw01 = fract(ang / 6.2831853 + 1.0);
+        let prog = clamp(in.extra, 0.0, 1.0);
+        if (prog < 0.999) {
+            let aa = 0.004;
+            arc_cov = 1.0 - smoothstep(prog - aa, prog + aa, cw01);
+        }
     }
-    return vec4<f32>(col * alpha, alpha);
+
+    if (texel.a <= 0.0005 || arc_cov <= 0.0005) {
+        discard;
+    }
+
+    // 纹理存储为 Premultiplied RGBA8，反解直通 RGB 后施加精确着色器效果
+    var color = texel.rgb / texel.a;
+    let wave = frame.params.w;
+    let abs_wave = abs(wave);
+
+    if (eff == 1) {
+        // HoldShine
+        color *= 0.95 + abs_wave * 0.5;
+    } else if (eff == 2) {
+        // BreakAnimate
+        let brightness = 0.95 + max(wave * 0.65, 0.0);
+        let contrast = 1.0 + min(wave * -0.55, 0.0);
+        color *= brightness;
+        color = vec3<f32>(0.5) + (color - vec3<f32>(0.5)) * contrast;
+    } else if (eff == 3) {
+        // MineGray
+        color = vec3<f32>(dot(color, vec3<f32>(0.299, 0.587, 0.114)));
+    } else if (eff == 4) {
+        // NoteColorTint
+        color = tint_note(color, in.tint);
+    } else if (eff == 5) {
+        // ExOverlay（叠色参数：mix=0.82/0.85, lighten=0.18/0.20）
+        let mix_w = clamp(in.extra, 0.0, 1.0);
+        let lighten = select(0.18, 0.20, mix_w > 0.835);
+        let mixed = mix(color, in.tint, mix_w);
+        color = mixed + (vec3<f32>(1.0) - mixed) * lighten;
+    }
+
+    color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    let out_alpha = texel.a * in.opacity * arc_cov;
+    return vec4<f32>(color * out_alpha, out_alpha);
 }

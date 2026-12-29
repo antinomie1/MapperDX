@@ -1,9 +1,9 @@
-use mapperdx_simai::{
-    AlphaEffectKind, Difficulty, MaidataDocument, MirrorAxis, NoteKind, ParseOptions, SlideShape,
-    compute_stats, cursor_to_time, mirror_chart_text, parse_chart, rotate_chart_text,
-    strip_alpha_syntax, time_to_cursor,
-};
 use mapperdx_simai::geometry::{PadId, sample_slide_track};
+use mapperdx_simai::{
+    AlphaKind, AlphaTarget, Difficulty, MaidataDocument, MirrorAxis, NoteKind, ParseOptions,
+    SlideEndpoint, SlideShape, compute_stats, cursor_to_time, mirror_chart_text, parse_chart,
+    rotate_chart_text, strip_alpha_syntax, time_to_cursor,
+};
 
 #[test]
 fn maidata_roundtrip() {
@@ -26,13 +26,13 @@ fn parse_standard_simai_full_coverage() {
     let src = concat!(
         "|| 注释行测试\n",
         "(120){4}\n",
-        "1,2b,3x,4bx,\n",
-        "15,1/5,2`6,1h[4:1],\n",
+        "0,1,2b,3x,4bx,\n",
+        "15,1/5,2`6,1h[4:1],1h,\n",
         "<HS*1.5>\n",
         "1-5[8:1],2^4[120#8:1],3<7[#0.5],4>8[0.2##8:1],\n",
         "1v5[8:1],2p6[8:1],3q7[8:1],4s8[8:1],5z1[8:1],\n",
         "1pp5[4:1],2qq6[4:1],3V57[4:1],4w8[4:1],\n",
-        "1-4-7[4:1],1-4[8:1]*-6[8:1]b,1?-5[8:1],2!-6[8:1],\n",
+        "1-4-7[4:1],1-4[8:1]-7[8:1],1-4[8:1]*-6[8:1]b,1?-5[8:1],2!-6[8:1],\n",
         "A1,B2f,C1,D3,E4,Chf[4:1],\n",
         "E\n"
     );
@@ -47,7 +47,6 @@ fn parse_standard_simai_full_coverage() {
     assert_eq!(out.chart.bpm_changes.len(), 1);
     assert_eq!(out.chart.hs_changes.len(), 1);
 
-    // 验证多滑星与链式滑星
     let multi = out
         .chart
         .notes
@@ -64,6 +63,17 @@ fn parse_standard_simai_full_coverage() {
         .find(|n| n.raw == "1-4-7[4:1]")
         .expect("应解析出链式滑星");
     assert_eq!(chain.slides[0].segments.len(), 2);
+    assert!(chain.slides[0].segments[0].duration_sec.is_none());
+
+    let per_seg = out
+        .chart
+        .notes
+        .iter()
+        .find(|n| n.raw == "1-4[8:1]-7[8:1]")
+        .expect("应解析出分段计时链式滑星");
+    assert_eq!(per_seg.slides[0].segments.len(), 2);
+    assert!(per_seg.slides[0].segments[0].duration_sec.is_some());
+    assert!(per_seg.slides[0].segments[1].duration_sec.is_some());
 
     let wifi = out
         .chart
@@ -73,7 +83,6 @@ fn parse_standard_simai_full_coverage() {
         .expect("应解析出 Wifi");
     assert_eq!(sample_slide_track(&wifi.slides[0]).len(), 3);
 
-    // 统计与 DX 满分验证
     let stats = compute_stats(&out.chart, 1.0);
     assert!(stats.total_notes > 20);
     assert_eq!(stats.max_dx_score, stats.total_notes * 3);
@@ -83,25 +92,33 @@ fn parse_standard_simai_full_coverage() {
 }
 
 #[test]
-fn parse_alpha_toggle_off_vs_on() {
+fn parse_alpha_full_coverage_and_toggle() {
     let src = concat!(
         "(150){4}\n",
         "|* Alpha 块注释 *|\n",
         "@4/4\n",
         "<SV*2>\n",
+        "<SPAWN*7.5>\n",
+        "<BOUNCE*4:1>\n",
+        "<SPAWNMODE*Once>\n",
         "<SHATTER*(True,0.45,8:1)>\n",
         "<TEXT*(\"第一行\n第二行\",4:1,color=00BBFF,style=Typewriter)>\n",
         "<JUDGELINEEXPAND*(True,8:1,CW)>\n",
+        "<JUDGELINE*(True)>\n",
         "XD1[8:1]/XC[4:1],\n",
-        "1d,1<<5[4:1],1A3B5K7[8:1],1~[custom.png],\n",
+        "1d,1<<5[4:1],1<<<5[4:1],1P05[4:1],1Q37[4:1],1rp5[4:1],1rq5[4:1],\n",
+        "1A3B5P0K7[8:1],A1-E5[4:1],1~[custom.png],A1~[3.5],\n",
+        "1~[1-5[4:1]],1h[4:1]~[1>5[2:1]],\n",
+        "<FAKE*tap=true,slide=true>\n",
+        "2,3-7[4:1],\n",
+        "<FAKE*tap=false,slide=false>\n",
         "@{8}2,3,4,5,\n",
         "E\n"
     );
 
-    // 默认关闭 Alpha：不生成 Alpha 特效和噪域，并给出警告
+    // 默认关闭 Alpha：不生成 Alpha 事件和噪域，并给出警告
     let off = parse_chart(src, ParseOptions::default());
-    assert!(off.chart.alpha_effects.is_empty());
-    assert!(off.chart.alpha_subtitles.is_empty());
+    assert!(off.chart.alpha_events.is_empty());
     assert!(off
         .chart
         .notes
@@ -122,11 +139,26 @@ fn parse_alpha_toggle_off_vs_on() {
         "开启 Alpha 后不应报错: {:?}",
         on.diagnostics
     );
-    assert_eq!(on.chart.alpha_effects.len(), 1);
-    assert_eq!(on.chart.alpha_effects[0].kind, AlphaEffectKind::Shatter);
-    assert_eq!(on.chart.alpha_subtitles.len(), 1);
-    assert!(on.chart.alpha_subtitles[0].text.contains('\n'));
-    assert_eq!(on.chart.alpha_display_events.len(), 1);
+    assert!(on
+        .chart
+        .alpha_events
+        .iter()
+        .any(|e| e.kind == AlphaKind::Filter && e.name == "SHATTER"));
+    assert!(on
+        .chart
+        .alpha_events
+        .iter()
+        .any(|e| e.kind == AlphaKind::Text && e.subtitle.text.contains('\n')));
+    assert!(on
+        .chart
+        .alpha_events
+        .iter()
+        .any(|e| e.kind == AlphaKind::Expand));
+    assert!(on
+        .chart
+        .alpha_events
+        .iter()
+        .any(|e| e.kind == AlphaKind::Fake && e.target == AlphaTarget::Tap));
     assert_eq!(on.chart.time_signatures.len(), 1);
 
     let noise_count = on
@@ -137,16 +169,104 @@ fn parse_alpha_toggle_off_vs_on() {
         .count();
     assert_eq!(noise_count, 2);
 
+    // 验证 D 区、Orbit P/Q、rp/rq、多圈螺旋、SlideCode
+    assert!(on.chart.notes.iter().any(|n| n.is_d_lane && n.lane == 1));
+    assert!(on.chart.notes.iter().any(|n| {
+        n.slides.first().is_some_and(|s| {
+            matches!(s.segments[0].shape, SlideShape::OrbitP { orbit: 0 })
+        })
+    }));
+    assert!(on.chart.notes.iter().any(|n| {
+        n.slides.first().is_some_and(|s| {
+            matches!(s.segments[0].shape, SlideShape::OrbitQ { orbit: 3 })
+        })
+    }));
+    assert!(on.chart.notes.iter().any(|n| {
+        n.slides
+            .first()
+            .is_some_and(|s| matches!(s.segments[0].shape, SlideShape::RevLoopP))
+    }));
+    assert!(on.chart.notes.iter().any(|n| {
+        n.slides
+            .first()
+            .is_some_and(|s| matches!(s.segments[0].shape, SlideShape::SpiralLeft { loops: 3 }))
+    }));
+
+    // 验证 Touch Slide 拆出 Touch 头 + 无头 Slide
+    let touch_slide = on
+        .chart
+        .notes
+        .iter()
+        .find(|n| n.kind == NoteKind::Slide && n.raw == "A1-E5[4:1]")
+        .expect("应解析 Touch Slide");
+    assert!(touch_slide.is_slide_no_head);
+    assert!(matches!(
+        touch_slide.slides[0].segments[0].start,
+        SlideEndpoint::Touch(p) if p.ring == 'A' && p.index == 1
+    ));
+    assert!(on
+        .chart
+        .notes
+        .iter()
+        .any(|n| n.kind == NoteKind::Touch && n.raw == "A1-E5[4:1]"));
+
+    // 验证自定义距离 & 借用轨迹载体
+    assert!(on
+        .chart
+        .notes
+        .iter()
+        .any(|n| n.raw == "A1~[3.5]" && n.touch_radius == Some(3.5)));
+    let carrier_tap = on
+        .chart
+        .notes
+        .iter()
+        .find(|n| n.raw == "1~[1-5[4:1]]")
+        .expect("应解析 Tap 借用轨迹载体");
+    assert!(carrier_tap.borrowed_track.is_some());
+    assert!(carrier_tap.is_fake);
+    let carrier_hold = on
+        .chart
+        .notes
+        .iter()
+        .find(|n| n.raw == "1h[4:1]~[1>5[2:1]]")
+        .expect("应解析 Hold 借用轨迹载体");
+    assert!(carrier_hold.borrowed_track.is_some());
+    assert!(carrier_hold.hold_sec > 0.0);
+
+    // 验证目标级 FAKE 标志：tap=true 命中 2；slide=true 命中 3-7 轨但不把 3 的星星头标假
+    let fake_tap = on
+        .chart
+        .notes
+        .iter()
+        .find(|n| n.raw == "2" && n.stream == 0)
+        .expect("应找到假 Tap 2");
+    assert!(fake_tap.is_fake);
+    let fake_slide = on
+        .chart
+        .notes
+        .iter()
+        .find(|n| n.raw == "3-7[4:1]")
+        .expect("应找到滑条 3-7");
+    assert!(!fake_slide.is_fake);
+    assert!(fake_slide.slides[0].is_fake);
+
     let slidecode = on
         .chart
         .notes
         .iter()
-        .find(|n| matches!(n.slides.first().and_then(|s| s.segments.first()).map(|g| &g.shape), Some(SlideShape::SlideCode { .. })))
+        .find(|n| {
+            matches!(
+                n.slides
+                    .first()
+                    .and_then(|s| s.segments.first())
+                    .map(|g| &g.shape),
+                Some(SlideShape::SlideCode { .. })
+            )
+        })
         .expect("应解析 SlideCode");
     let sampled = sample_slide_track(&slidecode.slides[0]);
     assert!(sampled[0].total_len > 1.0);
 
-    // 去除 Alpha 特效保留纯净 Simai
     let stripped = strip_alpha_syntax(src);
     assert!(!stripped.contains("SHATTER"));
     assert!(!stripped.contains("块注释"));

@@ -1,4 +1,4 @@
-//! 无理分析核心参数配置（180 TPS 判定精度，默认阈值对标 MaiMuriDX / MiaCode）。
+//! 无理分析核心参数配置（180 TPS 判定精度）。
 
 use serde::{Deserialize, Serialize};
 

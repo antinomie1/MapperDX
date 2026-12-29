@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mapperdx_audio::{
-    AudioEngine, AudioTrack, SfxBank, SpectrogramData, build_sfx_events, compute_spectrogram,
+    AudioEngine, AudioTrack, SfxBank, WaveformData, build_sfx_events, compute_waveform,
     decode_audio_file,
 };
 use mapperdx_export::{
     EncoderProbeResult, ExportProgress, VideoExportConfig, export_chart_video, probe_ffmpeg,
 };
 use mapperdx_muri::{MuriAlertLevel, MuriReport, analyze_muri};
-use mapperdx_player::PreparedChart;
+use mapperdx_player::{PreparedChart, load_rgba_image};
 use mapperdx_simai::{
     ChartStats, Diagnostic, DiagnosticSeverity, Difficulty, MaidataDocument, MirrorAxis,
     ParseOptions, compute_stats, cursor_to_time, format_chart_beats, mirror_chart_text,
@@ -28,7 +28,15 @@ use parking_lot::Mutex;
 
 use crate::gpu_player::PlayerRenderShared;
 use crate::settings::AppSettings;
-use crate::theme::{UiPalette, palette_by_id};
+use crate::theme::{UiPalette, apply_nsh_theme, palette_by_id};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarSection {
+    Explorer,
+    Metadata,
+    Diagnostics,
+    Tools,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BottomTab {
@@ -40,7 +48,6 @@ pub enum BottomTab {
 pub enum RightBottomTab {
     Stats,
     Muri,
-    Export,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +157,7 @@ pub struct AppStore {
     pub diagnostics: Signal<Vec<Diagnostic>>,
     pub stats: Signal<ChartStats>,
     pub muri_report: Signal<Arc<MuriReport>>,
-    pub spectrogram: Signal<Option<PtrEq<SpectrogramData>>>,
+    pub waveform: Signal<Option<PtrEq<WaveformData>>>,
     pub settings: Signal<AppSettings>,
 
     pub playhead_sec: Signal<f64>,
@@ -163,10 +170,13 @@ pub struct AppStore {
     pub cursor_time_sec: Signal<f64>,
 
     pub show_sidebar: Signal<bool>,
+    pub sidebar_section: Signal<SidebarSection>,
     pub show_bottom: Signal<bool>,
+    pub show_right_bottom: Signal<bool>,
     pub bottom_tab: Signal<BottomTab>,
     pub right_bottom_tab: Signal<RightBottomTab>,
     pub settings_open: Signal<bool>,
+    pub export_modal_open: Signal<bool>,
     pub settings_tab: Signal<SettingsTab>,
     pub logs: Signal<Vec<LogEntry>>,
     pub next_log_id: Signal<u64>,
@@ -185,6 +195,7 @@ pub struct AppStore {
 impl AppStore {
     pub fn init() -> Self {
         let settings = AppSettings::load();
+        apply_nsh_theme(&settings.theme_id);
         let doc = MaidataDocument::sample();
         let diff = doc.first_non_empty_difficulty();
         let initial_text = doc.slot(diff).chart_text.clone();
@@ -197,7 +208,11 @@ impl AppStore {
             },
         );
         let stats = compute_stats(&parse_out.chart, 1.0);
-        let muri = Arc::new(analyze_muri(&parse_out.chart, &settings.muri));
+        let muri = if settings.auto_muri_analysis && !settings.enable_alpha_syntax {
+            Arc::new(analyze_muri(&parse_out.chart, &settings.muri))
+        } else {
+            Arc::new(MuriReport::default())
+        };
         let duration = parse_out.chart.duration_sec.max(4.0);
         let sfx_events = Arc::new(build_sfx_events(&parse_out.chart));
         let prepared = Arc::new(PreparedChart::new(parse_out.chart));
@@ -209,13 +224,25 @@ impl AppStore {
         let clock_for_gpu = engine.clock();
         let engine_rc = Rc::new(Mutex::new(engine));
 
+        let mut init_player_cfg = settings.player.clone();
+        if settings.enable_alpha_syntax {
+            init_player_cfg.show_muri_overlay = false;
+        }
+
         let render_shared = Arc::new(Mutex::new(PlayerRenderShared {
             prepared: Arc::clone(&prepared),
-            player_config: settings.player.clone(),
-            muri_report: Some(Arc::clone(&muri)),
+            player_config: init_player_cfg,
+            muri_report: if settings.enable_alpha_syntax {
+                None
+            } else {
+                Some(Arc::clone(&muri))
+            },
+            bg_image: None,
+            chart_dir: None,
             is_playing: false,
             clock_fn: Arc::new(move || clock_for_gpu.position_sec()),
             waker: None,
+            first_frame_rendered: Arc::new(AtomicBool::new(false)),
         }));
 
         let probe = probe_ffmpeg(&settings.export.ffmpeg_bin);
@@ -255,7 +282,7 @@ impl AppStore {
             diagnostics: signal(parse_out.diagnostics),
             stats: signal(stats),
             muri_report: signal(muri),
-            spectrogram: signal(None),
+            waveform: signal(None),
             settings: signal(settings),
 
             playhead_sec: signal(0.0),
@@ -268,10 +295,13 @@ impl AppStore {
             cursor_time_sec: signal(0.0),
 
             show_sidebar: signal(true),
+            sidebar_section: signal(SidebarSection::Explorer),
             show_bottom: signal(true),
+            show_right_bottom: signal(true),
             bottom_tab: signal(BottomTab::Timeline),
             right_bottom_tab: signal(RightBottomTab::Stats),
             settings_open: signal(false),
+            export_modal_open: signal(false),
             settings_tab: signal(SettingsTab::General),
             logs: signal(init_logs),
             next_log_id: signal(3),
@@ -289,15 +319,29 @@ impl AppStore {
             })))),
         };
 
-        // 30Hz 轻量级 UI 轮询：仅在播放中同步播放头与进度条，以及消费后台导出状态
+        // 20Hz 轻量级 UI 轮询：GPU 播放器通过无锁原子时钟独立全速渲染，主线程仅轻量同步进度条与后台导出状态
         let s = store;
-        nsh_core::element::set_interval(Duration::from_millis(33), move || {
+        let startup_polls = Rc::new(std::cell::Cell::new(0u16));
+        nsh_core::element::set_interval(Duration::from_millis(50), move || {
+            // 启动阶段确保窗口 mapped 且图集就绪后立即唤醒 GpuView 首帧上屏（无需用户点击，首帧上屏后自动停止）
+            let p = startup_polls.get();
+            if p < 200 {
+                let rs = s.render_shared.get_untracked();
+                let g = rs.lock();
+                if !g.first_frame_rendered.load(Ordering::Acquire) {
+                    startup_polls.set(p + 1);
+                    g.wake();
+                } else {
+                    startup_polls.set(200);
+                }
+            }
+
             let (pos, playing) = {
                 let eng = s.audio_engine.get_untracked();
                 let guard = eng.lock();
                 (guard.position_sec(), guard.is_playing())
             };
-            if playing || (s.playhead_sec.get_untracked() - pos).abs() > 0.005 {
+            if (s.playhead_sec.get_untracked() - pos).abs() > 0.012 {
                 s.playhead_sec.set(pos);
             }
             if s.is_playing.get_untracked() != playing {
@@ -370,7 +414,7 @@ impl AppStore {
             },
         );
         let stats = compute_stats(&out.chart, 1.0);
-        let muri = if cfg.auto_muri_analysis {
+        let muri = if cfg.auto_muri_analysis && !cfg.enable_alpha_syntax {
             Arc::new(analyze_muri(&out.chart, &cfg.muri))
         } else {
             Arc::new(MuriReport::default())
@@ -395,12 +439,34 @@ impl AppStore {
             let rs = self.render_shared.get_untracked();
             let mut g = rs.lock();
             g.prepared = prepared;
-            g.muri_report = Some(muri);
+            g.player_config = cfg.player.clone();
+            if cfg.enable_alpha_syntax {
+                g.player_config.show_muri_overlay = false;
+                g.muri_report = None;
+            } else {
+                g.muri_report = Some(muri);
+            }
             g.wake();
         }
     }
 
     pub fn run_muri_now(&self) {
+        if self.settings.with_untracked(|s| s.enable_alpha_syntax) {
+            self.muri_report.set(Arc::new(MuriReport::default()));
+            {
+                let rs = self.render_shared.get_untracked();
+                let mut g = rs.lock();
+                g.muri_report = None;
+                g.player_config.show_muri_overlay = false;
+                g.wake();
+            }
+            self.push_log(
+                LogLevel::Info,
+                "无理",
+                "当前处于 Alpha 扩展语法模式，无理检测已自动禁用",
+            );
+            return;
+        }
         let prepared = self.prepared_chart.get_untracked();
         let muri_cfg = self.settings.with_untracked(|s| s.muri.clone());
         let report = Arc::new(analyze_muri(&prepared.chart, &muri_cfg));
@@ -451,7 +517,7 @@ impl AppStore {
         self.maidata_path.set(None);
         self.bgm_path.set(None);
         self.bgm_track.set(None);
-        self.spectrogram.set(None);
+        self.waveform.set(None);
         self.audio_engine.get_untracked().lock().clear_bgm();
         self.active_difficulty.set(diff);
         self.chart_text.set(text);
@@ -480,12 +546,23 @@ impl AppStore {
                     format!("已打开谱面 {} [{}]", title, diff.label()),
                 );
 
-                // 自动尝试探测同目录下的 track.mp3 / track.ogg / track.wav / track.flac
+                // 自动尝试探测同目录下的 track.* 背景音频与 bg.* 曲目封面
                 if let Some(dir) = path.parent() {
+                    {
+                        let rs = self.render_shared.get_untracked();
+                        rs.lock().chart_dir = Some(dir.to_path_buf());
+                    }
                     for name in ["track.mp3", "track.ogg", "track.wav", "track.flac"] {
                         let cand = dir.join(name);
                         if cand.is_file() {
                             self.load_bgm_path(cand);
+                            break;
+                        }
+                    }
+                    for name in ["bg.jpg", "bg.png", "bg.jpeg", "bg.webp"] {
+                        let cand = dir.join(name);
+                        if cand.is_file() {
+                            self.load_bg_image_path(cand);
                             break;
                         }
                     }
@@ -511,15 +588,42 @@ impl AppStore {
         }
     }
 
+    pub fn load_bg_image_path(&self, path: PathBuf) {
+        match load_rgba_image(&path) {
+            Ok(img) => {
+                let id = self.next_log_id.get_untracked() + 1000;
+                {
+                    let rs = self.render_shared.get_untracked();
+                    let mut g = rs.lock();
+                    g.bg_image = Some((id, Arc::new(img)));
+                    g.wake();
+                }
+                self.push_log(
+                    LogLevel::Info,
+                    "封面",
+                    format!(
+                        "已加载曲目封面 {}",
+                        path.file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ),
+                );
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Warn, "封面", format!("加载背景封面失败: {e}"));
+            }
+        }
+    }
+
     pub fn load_bgm_path(&self, path: PathBuf) {
         match decode_audio_file(&path) {
             Ok(track) => {
                 let dur = track.duration_sec();
-                let spec = Arc::new(compute_spectrogram(&track, 512, 48));
+                let wf = Arc::new(compute_waveform(&track, 250.0));
                 let track_arc = Arc::new(track);
                 self.bgm_path.set(Some(path.clone()));
                 self.bgm_track.set(Some(PtrEq(Arc::clone(&track_arc))));
-                self.spectrogram.set(Some(PtrEq(spec)));
+                self.waveform.set(Some(PtrEq(wf)));
                 {
                     let eng = self.audio_engine.get_untracked();
                     let guard = eng.lock();
@@ -530,7 +634,7 @@ impl AppStore {
                     LogLevel::Info,
                     "音频",
                     format!(
-                        "已加载音频 {}（时长 {:.2}s）并生成频谱图",
+                        "已加载音频 {}（时长 {:.2}s）并生成波形图",
                         path.file_name()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_default(),
@@ -643,14 +747,23 @@ impl AppStore {
     }
 
     pub fn update_settings(&self, mutate: impl FnOnce(&mut AppSettings)) {
+        let prev_theme = self.settings.with_untracked(|s| s.theme_id.clone());
         self.settings.update(mutate);
         let cfg = self.settings.get_untracked();
+        if cfg.theme_id != prev_theme {
+            apply_nsh_theme(&cfg.theme_id);
+        }
 
         // 同步到播放器共享状态与音频引擎
         {
             let rs = self.render_shared.get_untracked();
             let mut g = rs.lock();
-            g.player_config = cfg.player.clone();
+            let mut player_cfg = cfg.player.clone();
+            if cfg.enable_alpha_syntax {
+                player_cfg.show_muri_overlay = false;
+                g.muri_report = None;
+            }
+            g.player_config = player_cfg;
             g.wake();
         }
         {
@@ -667,6 +780,10 @@ impl AppStore {
         let mut enabled = false;
         self.update_settings(|s| {
             s.enable_alpha_syntax = !s.enable_alpha_syntax;
+            s.player.enable_alpha_effects = s.enable_alpha_syntax;
+            if s.enable_alpha_syntax {
+                s.player.show_muri_overlay = false;
+            }
             enabled = s.enable_alpha_syntax;
         });
         self.reparse_current_chart();
@@ -674,14 +791,22 @@ impl AppStore {
             LogLevel::Info,
             "Alpha",
             if enabled {
-                "已开启 Alpha 扩展语法解析与特效预览"
+                "已开启 Alpha 扩展语法解析与特效预览（无理检测已自动禁用）"
             } else {
-                "已关闭 Alpha 扩展语法（恢复标准 Simai 模式）"
+                "已关闭 Alpha 扩展语法（恢复标准 Simai 与无理检测）"
             },
         );
     }
 
     pub fn toggle_muri_overlay(&self) {
+        if self.settings.with_untracked(|s| s.enable_alpha_syntax) {
+            self.push_log(
+                LogLevel::Info,
+                "无理",
+                "Alpha 模式下已禁用无理检测与无理叠层",
+            );
+            return;
+        }
         let mut on = false;
         self.update_settings(|s| {
             s.player.show_muri_overlay = !s.player.show_muri_overlay;
@@ -709,10 +834,39 @@ impl AppStore {
             export_cfg.start_sec = a;
             export_cfg.end_sec = Some(b);
         }
+        if let Some(dir) = self
+            .maidata_path
+            .get_untracked()
+            .as_deref()
+            .and_then(|p| p.parent())
+        {
+            if export_cfg.pv_video_path.is_none() {
+                let pv = dir.join("pv.mp4");
+                if pv.is_file() {
+                    export_cfg.pv_video_path = Some(pv);
+                }
+            }
+            if export_cfg.bg_image_path.is_none() {
+                for name in ["bg.jpg", "bg.png", "bg.jpeg", "bg.webp"] {
+                    let p = dir.join(name);
+                    if p.is_file() {
+                        export_cfg.bg_image_path = Some(p);
+                        break;
+                    }
+                }
+            }
+        }
 
         let prepared = Arc::clone(&self.prepared_chart.get_untracked().0);
-        let muri = Some(self.muri_report.get_untracked());
-        let player_cfg = cfg.player.clone();
+        let mut player_cfg = cfg.player.clone();
+        if cfg.enable_alpha_syntax {
+            player_cfg.show_muri_overlay = false;
+        }
+        let muri = if !cfg.enable_alpha_syntax && player_cfg.show_muri_overlay {
+            Some(self.muri_report.get_untracked())
+        } else {
+            None
+        };
         let bgm = self.bgm_track.get_untracked().map(|p| p.0);
         let sfx_dir = cfg.custom_sfx_dir.clone();
 
@@ -726,7 +880,7 @@ impl AppStore {
             stage: "正在初始化渲染与编码管线...".to_owned(),
             encoder: "探测中".to_owned(),
         });
-        self.right_bottom_tab.set(RightBottomTab::Export);
+        self.export_modal_open.set(true);
         self.push_log(
             LogLevel::Info,
             "导出",
@@ -810,23 +964,25 @@ impl AppStore {
             ed.source = Some("simai".into());
             out.push(ed);
         }
-        let muri = self.muri_report.get();
-        for md in &muri.diagnostics {
-            let line = md.span.line.saturating_sub(1) as u32;
-            let col = md.span.col.saturating_sub(1) as u32;
-            let len = md.span.byte_end.saturating_sub(md.span.byte_start).clamp(1, 16) as u32;
-            let mut ed = EditorDiagnostic::default();
-            ed.range = EditorRange::new(
-                EditorPosition::new(line, col),
-                EditorPosition::new(line, col + len),
-            );
-            ed.severity = match md.level {
-                MuriAlertLevel::Muri => EditorDiagnosticSeverity::Error,
-                MuriAlertLevel::Warning => EditorDiagnosticSeverity::Warning,
-            };
-            ed.message = format!("[{}] {}", md.kind.label_zh(), md.detail).into();
-            ed.source = Some("muri".into());
-            out.push(ed);
+        if !self.settings.with(|s| s.enable_alpha_syntax) {
+            let muri = self.muri_report.get();
+            for md in &muri.diagnostics {
+                let line = md.span.line.saturating_sub(1) as u32;
+                let col = md.span.col.saturating_sub(1) as u32;
+                let len = md.span.byte_end.saturating_sub(md.span.byte_start).clamp(1, 16) as u32;
+                let mut ed = EditorDiagnostic::default();
+                ed.range = EditorRange::new(
+                    EditorPosition::new(line, col),
+                    EditorPosition::new(line, col + len),
+                );
+                ed.severity = match md.level {
+                    MuriAlertLevel::Muri => EditorDiagnosticSeverity::Error,
+                    MuriAlertLevel::Warning => EditorDiagnosticSeverity::Warning,
+                };
+                ed.message = format!("[{}] {}", md.kind.label_zh(), md.detail).into();
+                ed.source = Some("muri".into());
+                out.push(ed);
+            }
         }
         out
     }

@@ -35,12 +35,13 @@ dirs = "6"
 
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "pcm", "wav", "flac"] }
 cpal = "0.15"
-rustfft = "6"
 
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ttf-parser = "0.25"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 
 # longbridge/nsh 跨平台原生 GUI（显式关闭 default-features 与 js，仅启用 shader 与 editor）
 nsh-core = { version = "0.11.1", default-features = false, features = ["shader"] }
@@ -49,6 +50,18 @@ nsh-gpu = "0.11.1"
 nsh-platform-linux = { version = "0.11.1", default-features = false, features = ["shader", "editor"] }
 nsh-platform-macos = { version = "0.11.1", default-features = false, features = ["shader", "editor"] }
 nsh-platform-windows = { version = "0.11.1", default-features = false, features = ["shader", "editor"] }
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

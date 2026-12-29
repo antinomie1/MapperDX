@@ -1,12 +1,13 @@
-//! 完整分组设置弹窗（常规与外观、播放器与皮肤、音频与偏移、无理分析、视频导出默认）。
+//! 偏好设置弹窗（现代双主题深/浅切换 + 清晰字号 + 原生悬停高亮 + Alpha 无理禁用提示）。
 
-use mapperdx_export::{AccelPreference, RenderBackendPreference};
-use mapperdx_player::{CenterDisplayMode, JudgeLineStyle, SkinPreset};
-use nsh_base::button;
+use mapperdx_export::{AccelPreference, VideoCodec};
+use mapperdx_player::{FireworkStyle, SkinPreset};
+use nsh_base::{SliderValue, button, slider, switch};
 use nsh_core::prelude::*;
 
 use crate::state::{AppStore, SettingsTab};
-use crate::theme::THEME_IDS;
+use crate::theme::{THEME_IDS, UI};
+use crate::ui::icons::{IconKind, icon};
 
 pub fn settings_overlay(store: AppStore) -> impl IntoElement {
     dynamic(move || {
@@ -26,592 +27,657 @@ pub fn settings_overlay(store: AppStore) -> impl IntoElement {
             }))
             .child(
                 view()
-                    .w(px(660.0))
-                    .h(px(480.0))
+                    .w(px(780.0))
+                    .h(px(580.0))
                     .flex_col()
-                    .rounded(px(8.0))
-                    .bg(move || store.palette().bg_panel)
+                    .rounded(px(14.0))
+                    .overflow_hidden()
+                    .shadow_2xl()
+                    .bg(UI.bg_panel)
                     .border_1()
-                    .border_color(move || store.palette().border)
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .px_4()
-                            .py_3()
-                            .border_b_1()
-                            .border_color(move || store.palette().border)
-                            .child(
-                                text("MapperDX 偏好设置")
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(px(14.0))
-                                    .text_color(move || store.palette().text),
-                            )
-                            .child(
-                                button()
-                                    .on_press(move || store.settings_open.set(false))
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(4.0))
-                                    .bg(move || store.palette().bg_elevated)
-                                    .child(
-                                        text("关闭")
-                                            .text_size(px(12.0))
-                                            .text_color(move || store.palette().text),
-                                    ),
-                            ),
-                    )
+                    .border_color(UI.border)
+                    .child(header(store))
                     .child(
                         view()
                             .flex_1()
                             .flex_row()
+                            .min_h(px(0.0))
+                            .child(nav_rail(store))
                             .child(
-                                // 左侧设置分类导航
-                                view()
-                                    .w(px(150.0))
-                                    .flex_col()
-                                    .gap_1()
-                                    .p_2()
-                                    .border_r_1()
-                                    .border_color(move || store.palette().border)
-                                    .child(nav_tab(store, "常规与外观", SettingsTab::General))
-                                    .child(nav_tab(store, "播放器与皮肤", SettingsTab::Player))
-                                    .child(nav_tab(store, "音频与偏移", SettingsTab::Audio))
-                                    .child(nav_tab(store, "无理检测", SettingsTab::Muri))
-                                    .child(nav_tab(store, "视频导出", SettingsTab::Export)),
-                            )
-                            .child(scroll().flex_1().p_4().child(dynamic(move || {
-                                match store.settings_tab.get() {
-                                    SettingsTab::General => tab_general(store).into_element(),
-                                    SettingsTab::Player => tab_player(store).into_element(),
-                                    SettingsTab::Audio => tab_audio(store).into_element(),
-                                    SettingsTab::Muri => tab_muri(store).into_element(),
-                                    SettingsTab::Export => tab_export(store).into_element(),
-                                }
-                            }))),
+                                scroll()
+                                    .flex_1()
+                                    .p_6()
+                                    .child(dynamic(move || match store.settings_tab.get() {
+                                        SettingsTab::General => tab_general(store).into_element(),
+                                        SettingsTab::Player => tab_player(store).into_element(),
+                                        SettingsTab::Audio => tab_audio(store).into_element(),
+                                        SettingsTab::Muri => tab_muri(store).into_element(),
+                                        SettingsTab::Export => tab_export(store).into_element(),
+                                    })),
+                            ),
                     ),
             )
             .into_element()
     })
 }
 
-fn nav_tab(store: AppStore, label: &'static str, tab: SettingsTab) -> impl IntoElement {
-    button()
-        .on_press(move || store.settings_tab.set(tab))
-        .px_3()
-        .py_2()
-        .rounded(px(4.0))
-        .bg(move || {
-            if store.settings_tab.get() == tab {
-                store.palette().bg_elevated
-            } else {
-                store.palette().bg_panel
-            }
-        })
+fn header(store: AppStore) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_5()
+        .py_3p5()
+        .bg(UI.bg_activity)
+        .border_b_1()
+        .border_color(UI.border)
         .child(
-            text(label)
-                .text_size(px(12.0))
-                .text_color(move || {
-                    if store.settings_tab.get() == tab {
-                        store.palette().accent
-                    } else {
-                        store.palette().text
-                    }
-                }),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2p5()
+                .child(icon(IconKind::Settings, 19.0, move || {
+                    store.palette().accent
+                }))
+                .child(
+                    text("偏好设置")
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(16.0))
+                        .text_color(UI.text),
+                ),
+        )
+        .child(
+            button()
+                .accessibility_label(Some(SharedString::from("关闭设置")))
+                .on_press(move || store.settings_open.set(false))
+                .w(px(30.0))
+                .h(px(30.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .bg(UI.bg_elevated)
+                .border_1()
+                .border_color(UI.border)
+                .hover(|s| s.bg(UI.bg_hover).border_color(UI.border_hover))
+                .active(|s| s.bg(UI.bg_active))
+                .cursor_pointer()
+                .transition_colors()
+                .child(icon(IconKind::Close, 14.0, move || {
+                    store.palette().text_muted
+                })),
         )
 }
 
+fn nav_rail(store: AppStore) -> impl IntoElement {
+    let items = [
+        (SettingsTab::General, "通用与外观"),
+        (SettingsTab::Player, "谱面播放器"),
+        (SettingsTab::Audio, "音频与打击音"),
+        (SettingsTab::Muri, "无理检测"),
+        (SettingsTab::Export, "视频导出默认"),
+    ];
+    let mut rail = view()
+        .w(px(184.0))
+        .flex_col()
+        .gap_1p5()
+        .p_3p5()
+        .bg(UI.bg_activity)
+        .border_r_1()
+        .border_color(UI.border);
+
+    for (tab, label) in items {
+        let is_selected = move || store.settings_tab.get() == tab;
+        rail = rail.child(
+            button()
+                .selected(is_selected)
+                .on_press(move || store.settings_tab.set(tab))
+                .app_class("px-3.5 py-2.5 rounded-lg flex items-start bg-transparent hover:bg-accent active:opacity-85 selected:bg-primary selected:hover:bg-primary/90 cursor-pointer transition-colors")
+                .child(
+                    text(label)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if is_selected() {
+                                store.palette().accent_fg
+                            } else {
+                                store.palette().text_muted
+                            }
+                        }),
+                ),
+        );
+    }
+    rail
+}
+
 fn tab_general(store: AppStore) -> impl IntoElement {
-    let cfg = store.settings.get();
+    let mut theme_grid = view().flex_row().gap_2p5();
+    for &(id, label) in THEME_IDS {
+        let is_selected = move || store.settings.with(|s| s.theme_id == id);
+        theme_grid = theme_grid.child(
+            button()
+                .selected(is_selected)
+                .on_press(move || {
+                    store.update_settings(|s| s.theme_id = id.to_owned());
+                })
+                .app_class("flex-1 px-4 py-2.5 rounded-lg border border-border bg-secondary hover:bg-accent active:opacity-85 selected:bg-primary selected:border-primary selected:hover:bg-primary/90 cursor-pointer transition-colors flex flex-row items-center justify-center gap-2")
+                .child(
+                    view()
+                        .w(px(12.0))
+                        .h(px(12.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(UI.border)
+                        .bg(if id == "light" {
+                            crate::theme::hex(0xF8FAFC)
+                        } else {
+                            crate::theme::hex(0x0E1117)
+                        }),
+                )
+                .child(
+                    text(label)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if is_selected() {
+                                store.palette().accent_fg
+                            } else {
+                                store.palette().text
+                            }
+                        }),
+                ),
+        );
+    }
+
     view()
         .flex_col()
-        .gap_3()
+        .gap_5()
         .child(
-            text("界面主题配色")
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(12.0))
-                .text_color(move || store.palette().text),
+            view()
+                .flex_col()
+                .gap_2p5()
+                .child(group_title("外观主题"))
+                .child(theme_grid),
         )
-        .child(
-            view().flex_row().flex_wrap().gap_2().children(
-                THEME_IDS.iter().map(move |&(id, label)| {
-                    let active = cfg.theme_id == id;
-                    button()
-                        .on_press(move || {
-                            store.update_settings(|s| s.theme_id = id.to_owned());
-                        })
-                        .px_3()
-                        .py_1()
-                        .rounded(px(4.0))
-                        .bg(if active {
-                            store.palette().accent
-                        } else {
-                            store.palette().bg_elevated
-                        })
-                        .child(
-                            text(label)
-                                .text_size(px(11.0))
-                                .text_color(if active {
-                                    store.palette().accent_fg
-                                } else {
-                                    store.palette().text
-                                }),
-                        )
-                }),
-            ),
-        )
-        .child(toggle_row(
-            store,
-            "启用 Alpha 扩展语法（默认关闭，兼容 MajdataViewAlpha）",
-            cfg.enable_alpha_syntax,
-            move || store.toggle_alpha_syntax(),
-        ))
-        .child(toggle_row(
-            store,
-            "编辑时自动实时执行无理分析",
-            cfg.auto_muri_analysis,
-            move || {
-                store.update_settings(|s| s.auto_muri_analysis = !s.auto_muri_analysis);
+        .child(switch_row(
+            "启用 Alpha 扩展语法",
+            "默认关闭；开启后解析 Alpha 扩展语法与特效，并自动禁用无理检测",
+            move || store.settings.with(|s| s.enable_alpha_syntax),
+            move |v| {
+                store.update_settings(|s| {
+                    s.enable_alpha_syntax = v;
+                    s.player.enable_alpha_effects = v;
+                    if v {
+                        s.player.show_muri_overlay = false;
+                    }
+                });
                 store.reparse_current_chart();
             },
         ))
-        .child(toggle_row(
-            store,
+        .child(switch_row(
             "代码编辑器自动换行",
-            cfg.editor_soft_wrap,
-            move || {
-                store.update_settings(|s| s.editor_soft_wrap = !s.editor_soft_wrap);
-            },
+            "长小节自动折行显示，减少横向滚动",
+            move || store.settings.with(|s| s.editor_soft_wrap),
+            move |v| store.update_settings(|s| s.editor_soft_wrap = v),
         ))
-        .child(step_row(
-            store,
+        .child(slider_row(
             "编辑器字号",
-            format!("{:.1} pt", cfg.editor_font_size),
-            move || {
-                store.update_settings(|s| {
-                    s.editor_font_size = (s.editor_font_size - 1.0).max(10.0);
-                });
-            },
-            move || {
-                store.update_settings(|s| {
-                    s.editor_font_size = (s.editor_font_size + 1.0).min(24.0);
-                });
-            },
+            12.0,
+            24.0,
+            1.0,
+            move || store.settings.with(|s| s.editor_font_size as f64),
+            move |v| format!("{v:.0} px"),
+            move |v| store.update_settings(|s| s.editor_font_size = v as f32),
         ))
 }
 
 fn tab_player(store: AppStore) -> impl IntoElement {
-    let p = store.settings.with(|s| s.player.clone());
     view()
         .flex_col()
-        .gap_3()
-        .child(step_row(
-            store,
-            "外圈音符流速 (Note Speed)",
-            format!("{:.1}", p.note_speed),
-            move || {
-                store.update_settings(|s| s.player.note_speed = (s.player.note_speed - 0.5).max(1.0));
-            },
-            move || {
-                store.update_settings(|s| s.player.note_speed = (s.player.note_speed + 0.5).min(11.0));
-            },
-        ))
-        .child(step_row(
-            store,
-            "Touch 触控流速",
-            format!("{:.1}", p.touch_speed),
-            move || {
-                store.update_settings(|s| s.player.touch_speed = (s.player.touch_speed - 0.5).max(1.0));
-            },
-            move || {
-                store.update_settings(|s| s.player.touch_speed = (s.player.touch_speed + 0.5).min(11.0));
-            },
-        ))
-        .child(step_row(
-            store,
-            "音符缩放比例",
-            format!("{:.0}%", p.note_scale * 100.0),
-            move || {
-                store.update_settings(|s| s.player.note_scale = (s.player.note_scale - 0.1).max(0.6));
-            },
-            move || {
-                store.update_settings(|s| s.player.note_scale = (s.player.note_scale + 0.1).min(1.5));
-            },
-        ))
-        .child(toggle_row(
-            store,
-            "内置皮肤风格（DX / SD 切换）",
-            p.skin_preset == SkinPreset::Dx,
-            move || {
-                store.update_settings(|s| {
-                    s.player.skin_preset = match s.player.skin_preset {
-                        SkinPreset::Dx => SkinPreset::Sd,
-                        SkinPreset::Sd => SkinPreset::Dx,
-                    };
-                });
-            },
-        ))
-        .child(toggle_row(
-            store,
-            "显示 Each 同步引导弧",
-            p.show_guide_arcs,
-            move || store.update_settings(|s| s.player.show_guide_arcs = !s.player.show_guide_arcs),
-        ))
-        .child(toggle_row(
-            store,
-            "旧版星星重叠层级（后出现者在上）",
-            p.legacy_star_order,
-            move || {
-                store.update_settings(|s| s.player.legacy_star_order = !s.player.legacy_star_order);
-            },
-        ))
+        .gap_5()
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(format!(
-                        "判定圈样式: {:?} | 中央 HUD: {:?}",
-                        p.judge_line_style, p.center_display
-                    ))
-                    .text_size(px(11.0))
-                    .text_color(move || store.palette().text_muted),
-                )
+                .flex_col()
+                .gap_2p5()
+                .child(group_title("真实贴图皮肤预设"))
                 .child(
                     view()
                         .flex_row()
-                        .gap_1()
-                        .child(opt_btn(store, "切换判定圈", move || {
-                            store.update_settings(|s| {
-                                s.player.judge_line_style = match s.player.judge_line_style {
-                                    JudgeLineStyle::Default => JudgeLineStyle::SensorArea,
-                                    JudgeLineStyle::SensorArea => JudgeLineStyle::Magical,
-                                    JudgeLineStyle::Magical => JudgeLineStyle::Hidden,
-                                    JudgeLineStyle::Hidden => JudgeLineStyle::Default,
-                                };
-                            });
-                        }))
-                        .child(opt_btn(store, "切换 HUD", move || {
-                            store.update_settings(|s| {
-                                s.player.center_display = match s.player.center_display {
-                                    CenterDisplayMode::Combo => CenterDisplayMode::Achievement,
-                                    CenterDisplayMode::Achievement => CenterDisplayMode::DxScore,
-                                    CenterDisplayMode::DxScore => CenterDisplayMode::Off,
-                                    CenterDisplayMode::Off => CenterDisplayMode::Combo,
-                                };
-                            });
-                        })),
+                        .gap_2()
+                        .child(choice_pill(
+                            store,
+                            "DX 街机皮肤",
+                            move || store.settings.with(|s| s.player.skin_preset == SkinPreset::Dx),
+                            move || store.update_settings(|s| s.player.skin_preset = SkinPreset::Dx),
+                        ))
+                        .child(choice_pill(
+                            store,
+                            "SD 经典皮肤",
+                            move || store.settings.with(|s| s.player.skin_preset == SkinPreset::Sd),
+                            move || store.update_settings(|s| s.player.skin_preset = SkinPreset::Sd),
+                        )),
                 ),
         )
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .justify_between()
+                .flex_col()
+                .gap_2p5()
+                .child(group_title("Hanabi 烟花样式"))
                 .child(
-                    text(format!(
-                        "自定义皮肤目录: {}",
-                        p.custom_skin_dir
-                            .as_ref()
-                            .map(|d| d.display().to_string())
-                            .unwrap_or_else(|| "使用内置程序化 MIT 皮肤".to_owned())
-                    ))
-                    .text_size(px(11.0))
-                    .text_color(move || store.palette().text_muted),
-                )
-                .child(opt_btn(store, "选择目录", move || {
-                    store.pick_custom_skin_dir()
-                })),
+                    view()
+                        .flex_row()
+                        .gap_2()
+                        .child(choice_pill(
+                            store,
+                            "官机标准烟花 (Standard)",
+                            move || {
+                                store
+                                    .settings
+                                    .with(|s| s.player.firework_style == FireworkStyle::Standard)
+                            },
+                            move || {
+                                store.update_settings(|s| {
+                                    s.player.firework_style = FireworkStyle::Standard
+                                })
+                            },
+                        ))
+                        .child(choice_pill(
+                            store,
+                            "现代 Modern",
+                            move || {
+                                store
+                                    .settings
+                                    .with(|s| s.player.firework_style == FireworkStyle::Modern)
+                            },
+                            move || {
+                                store.update_settings(|s| {
+                                    s.player.firework_style = FireworkStyle::Modern
+                                })
+                            },
+                        )),
+                ),
         )
+        .child(slider_row(
+            "外圈流速 (HS)",
+            1.0,
+            10.0,
+            0.25,
+            move || store.settings.with(|s| s.player.note_speed),
+            move |v| format!("{v:.2}"),
+            move |v| store.update_settings(|s| s.player.note_speed = v),
+        ))
+        .child(slider_row(
+            "内屏 Touch 流速",
+            1.0,
+            10.0,
+            0.25,
+            move || store.settings.with(|s| s.player.touch_speed),
+            move |v| format!("{v:.2}"),
+            move |v| store.update_settings(|s| s.player.touch_speed = v),
+        ))
+        .child(slider_row(
+            "音符缩放比例",
+            0.7,
+            1.35,
+            0.05,
+            move || store.settings.with(|s| s.player.note_scale as f64),
+            move |v| format!("{:.0}%", v * 100.0),
+            move |v| store.update_settings(|s| s.player.note_scale = v as f32),
+        ))
+        .child(slider_row(
+            "有封面时内圈亮度",
+            0.0,
+            0.85,
+            0.05,
+            move || store.settings.with(|s| s.player.background_brightness_inner as f64),
+            move |v| format!("{:.0}%", v * 100.0),
+            move |v| {
+                store.update_settings(|s| {
+                    s.player.background_brightness_inner = v as f32;
+                    s.player.background_dim = (1.0 - v as f32).clamp(0.0, 1.0);
+                })
+            },
+        ))
+        .child(switch_row(
+            "显示单键判定字 (CRITICAL PERFECT / BREAK)",
+            "在 Tap / Hold / Touch 命中后弹出街机原版缩放判定文字",
+            move || store.settings.with(|s| s.player.show_judge_text),
+            move |v| store.update_settings(|s| s.player.show_judge_text = v),
+        ))
+        .child(switch_row(
+            "显示 Slide / Wifi JUST 判定贴图",
+            "在滑星与 Wifi 结束时于轨道之上、音符之下显示对应形状的 JUST 贴图",
+            move || store.settings.with(|s| s.player.show_slide_judge),
+            move |v| store.update_settings(|s| s.player.show_slide_judge = v),
+        ))
+        .child(switch_row(
+            "显示 33 区触控参考网格",
+            "在判定圈内叠加传感器分区参考线",
+            move || store.settings.with(|s| s.player.show_touch_grid),
+            move |v| store.update_settings(|s| s.player.show_touch_grid = v),
+        ))
+        .child(switch_row(
+            "启用 Alpha 画面滤镜与特效",
+            "预览镜头缩放、旋转、闪烁、暗角与字幕事件",
+            move || store.settings.with(|s| s.player.enable_alpha_effects),
+            move |v| store.update_settings(|s| s.player.enable_alpha_effects = v),
+        ))
 }
 
 fn tab_audio(store: AppStore) -> impl IntoElement {
-    let a = store.settings.with(|s| s.audio.clone());
-    let sfx_dir = store.settings.with(|s| s.custom_sfx_dir.clone());
     view()
         .flex_col()
-        .gap_3()
-        .child(step_row(
-            store,
-            "BGM 音量",
-            format!("{:.0}%", a.bgm_volume * 100.0),
-            move || {
-                store.update_settings(|s| s.audio.bgm_volume = (s.audio.bgm_volume - 0.1).max(0.0));
-            },
-            move || {
-                store.update_settings(|s| s.audio.bgm_volume = (s.audio.bgm_volume + 0.1).min(1.5));
-            },
+        .gap_5()
+        .child(slider_row(
+            "背景音乐 (BGM) 音量",
+            0.0,
+            1.0,
+            0.05,
+            move || store.settings.with(|s| s.audio.bgm_volume as f64),
+            move |v| format!("{:.0}%", v * 100.0),
+            move |v| store.update_settings(|s| s.audio.bgm_volume = v as f32),
         ))
-        .child(step_row(
-            store,
-            "打击音音量 (SFX)",
-            format!("{:.0}%", a.sfx_volume * 100.0),
-            move || {
-                store.update_settings(|s| s.audio.sfx_volume = (s.audio.sfx_volume - 0.1).max(0.0));
-            },
-            move || {
-                store.update_settings(|s| s.audio.sfx_volume = (s.audio.sfx_volume + 0.1).min(1.5));
-            },
+        .child(slider_row(
+            "街机打击音 (Answer / Judge / Slide)",
+            0.0,
+            1.0,
+            0.05,
+            move || store.settings.with(|s| s.audio.sfx_volume as f64),
+            move |v| format!("{:.0}%", v * 100.0),
+            move |v| store.update_settings(|s| s.audio.sfx_volume = v as f32),
         ))
-        .child(step_row(
-            store,
-            "全局音频延迟偏移",
-            format!("{:+.0} ms", a.offset_ms),
-            move || {
-                store.update_settings(|s| s.audio.offset_ms -= 5.0);
-            },
-            move || {
-                store.update_settings(|s| s.audio.offset_ms += 5.0);
-            },
+        .child(slider_row(
+            "音频延迟校准 (Offset)",
+            -200.0,
+            200.0,
+            5.0,
+            move || store.settings.with(|s| s.audio.offset_ms),
+            move |v| format!("{v:+.0} ms"),
+            move |v| store.update_settings(|s| s.audio.offset_ms = v),
         ))
-        .child(toggle_row(store, "静音全部音频输出", a.muted, move || {
-            store.update_settings(|s| s.audio.muted = !s.audio.muted);
-        }))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(format!(
-                        "自定义 SFX 目录: {}",
-                        sfx_dir
-                            .as_ref()
-                            .map(|d| d.display().to_string())
-                            .unwrap_or_else(|| "使用内置 DSP 合成音效".to_owned())
-                    ))
-                    .text_size(px(11.0))
-                    .text_color(move || store.palette().text_muted),
-                )
-                .child(opt_btn(store, "选择目录", move || {
-                    store.pick_custom_sfx_dir()
-                })),
-        )
+        .child(switch_row(
+            "静音播放",
+            "临时关闭背景音乐与街机打击音效输出",
+            move || store.settings.with(|s| s.audio.muted),
+            move |v| store.update_settings(|s| s.audio.muted = v),
+        ))
 }
 
 fn tab_muri(store: AppStore) -> impl IntoElement {
-    let m = store.settings.with(|s| s.muri.clone());
     view()
         .flex_col()
-        .gap_3()
-        .child(step_row(
-            store,
-            "静态撞尾无理阈值",
-            format!("{:.0} ms", m.static_tap_on_slide_ms),
-            move || {
-                store.update_settings(|s| {
-                    s.muri.static_tap_on_slide_ms = (s.muri.static_tap_on_slide_ms - 10.0).max(100.0);
-                });
-                store.run_muri_now();
-            },
-            move || {
-                store.update_settings(|s| {
-                    s.muri.static_tap_on_slide_ms = (s.muri.static_tap_on_slide_ms + 10.0).min(300.0);
-                });
-                store.run_muri_now();
-            },
-        ))
-        .child(step_row(
-            store,
-            "单手触控半径（1080p 参考像素）",
-            format!("{:.0} px", m.hand_radius_px),
-            move || {
-                store.update_settings(|s| {
-                    s.muri.hand_radius_px = (s.muri.hand_radius_px - 3.0).max(0.0);
-                });
-                store.run_muri_now();
-            },
-            move || {
-                store.update_settings(|s| {
-                    s.muri.hand_radius_px = (s.muri.hand_radius_px + 3.0).min(60.0);
-                });
-                store.run_muri_now();
+        .gap_5()
+        .child(dynamic(move || {
+            if store.settings.with(|s| s.enable_alpha_syntax) {
+                view()
+                    .p_3p5()
+                    .rounded(px(8.0))
+                    .bg(UI.bg_input)
+                    .border_1()
+                    .border_color(UI.warning)
+                    .child(
+                        text("当前已开启 Alpha 扩展语法，无理检测与无理叠层处于禁用状态。以下参数将在关闭 Alpha 语法后生效。")
+                            .text_size(px(13.0))
+                            .text_color(UI.warning),
+                    )
+                    .into_element()
+            } else {
+                view().into_element()
+            }
+        }))
+        .child(switch_row(
+            "编辑时实时自动运行无理检测",
+            "修改谱面后立即以 180 TPS 精度复检 5 大类无理规则",
+            move || store.settings.with(|s| s.auto_muri_analysis),
+            move |v| {
+                store.update_settings(|s| s.auto_muri_analysis = v);
+                store.reparse_current_chart();
             },
         ))
-        .child(toggle_row(
-            store,
-            "启用 180 TPS 动态内屏/多押无理模拟",
-            m.enable_dynamic,
+        .child(switch_row(
+            "播放器实时叠加无理触控垫片",
+            "在发生冲突的传感器区域以红色半透明高亮提示（Alpha 模式下禁用）",
             move || {
-                store.update_settings(|s| s.muri.enable_dynamic = !s.muri.enable_dynamic);
-                store.run_muri_now();
+                !store.settings.with(|s| s.enable_alpha_syntax)
+                    && store.settings.with(|s| s.player.show_muri_overlay)
+            },
+            move |v| {
+                if !store.settings.with_untracked(|s| s.enable_alpha_syntax) {
+                    store.update_settings(|s| s.player.show_muri_overlay = v);
+                }
             },
         ))
-        .child(toggle_row(
-            store,
-            "Wifi 滑星强制要求 C 区抬手判",
-            m.wifi_need_c,
-            move || {
-                store.update_settings(|s| s.muri.wifi_need_c = !s.muri.wifi_need_c);
-                store.run_muri_now();
+        .child(slider_row(
+            "撞尾无理最大容差",
+            80.0,
+            280.0,
+            10.0,
+            move || store.settings.with(|s| s.muri.static_tap_on_slide_ms),
+            move |v| format!("{v:.0} ms"),
+            move |v| {
+                store.update_settings(|s| s.muri.static_tap_on_slide_ms = v);
+                store.reparse_current_chart();
+            },
+        ))
+        .child(slider_row(
+            "叠键判定窗口",
+            20.0,
+            120.0,
+            5.0,
+            move || store.settings.with(|s| s.muri.overlap_threshold_ms),
+            move |v| format!("{v:.0} ms"),
+            move |v| {
+                store.update_settings(|s| s.muri.overlap_threshold_ms = v);
+                store.reparse_current_chart();
             },
         ))
 }
 
 fn tab_export(store: AppStore) -> impl IntoElement {
-    let e = store.settings.with(|s| s.export.clone());
     view()
         .flex_col()
-        .gap_3()
-        .child(step_row(
-            store,
-            "默认画质 CRF（越小越清晰）",
-            format!("CRF {}", e.crf),
-            move || {
-                store.update_settings(|s| s.export.crf = s.export.crf.saturating_sub(2).max(12));
-            },
-            move || {
-                store.update_settings(|s| s.export.crf = (s.export.crf + 2).min(36));
-            },
-        ))
-        .child(toggle_row(
-            store,
-            "对背景 PV 视频启用硬件解码（失败自动回退软解）",
-            e.hw_decode_pv,
-            move || store.update_settings(|s| s.export.hw_decode_pv = !s.export.hw_decode_pv),
-        ))
+        .gap_5()
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(format!(
-                        "编码加速: {:?} | 渲染后端: {:?}",
-                        e.accel, e.render_backend
-                    ))
-                    .text_size(px(11.0))
-                    .text_color(move || store.palette().text_muted),
-                )
+                .flex_col()
+                .gap_2p5()
+                .child(group_title("默认编码器"))
                 .child(
                     view()
                         .flex_row()
-                        .gap_1()
-                        .child(opt_btn(store, "切换硬/软编", move || {
-                            store.update_settings(|s| {
-                                s.export.accel = match s.export.accel {
-                                    AccelPreference::AutoHardwareThenSoftware => {
-                                        AccelPreference::HardwareOnly
-                                    }
-                                    AccelPreference::HardwareOnly => AccelPreference::SoftwareOnly,
-                                    AccelPreference::SoftwareOnly => {
-                                        AccelPreference::AutoHardwareThenSoftware
-                                    }
-                                };
-                            });
-                        }))
-                        .child(opt_btn(store, "切换 GPU/CPU 渲染", move || {
-                            store.update_settings(|s| {
-                                s.export.render_backend = match s.export.render_backend {
-                                    RenderBackendPreference::AutoGpuThenCpu => {
-                                        RenderBackendPreference::GpuOnly
-                                    }
-                                    RenderBackendPreference::GpuOnly => {
-                                        RenderBackendPreference::CpuOnly
-                                    }
-                                    RenderBackendPreference::CpuOnly => {
-                                        RenderBackendPreference::AutoGpuThenCpu
-                                    }
-                                };
-                            });
-                        })),
+                        .gap_2()
+                        .child(choice_pill(
+                            store,
+                            "H.264",
+                            move || store.settings.with(|s| s.export.codec == VideoCodec::H264),
+                            move || store.update_settings(|s| s.export.codec = VideoCodec::H264),
+                        ))
+                        .child(choice_pill(
+                            store,
+                            "H.265",
+                            move || store.settings.with(|s| s.export.codec == VideoCodec::H265),
+                            move || store.update_settings(|s| s.export.codec = VideoCodec::H265),
+                        ))
+                        .child(choice_pill(
+                            store,
+                            "VP9",
+                            move || store.settings.with(|s| s.export.codec == VideoCodec::Vp9),
+                            move || store.update_settings(|s| s.export.codec = VideoCodec::Vp9),
+                        ))
+                        .child(choice_pill(
+                            store,
+                            "AV1",
+                            move || store.settings.with(|s| s.export.codec == VideoCodec::Av1),
+                            move || store.update_settings(|s| s.export.codec = VideoCodec::Av1),
+                        )),
                 ),
-        )
-}
-
-fn toggle_row(
-    store: AppStore,
-    label: &'static str,
-    checked: bool,
-    on_toggle: impl Fn() + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .p_2()
-        .rounded(px(4.0))
-        .bg(move || store.palette().bg_input)
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .text_color(move || store.palette().text),
-        )
-        .child(
-            button()
-                .on_press(on_toggle)
-                .px_3()
-                .py_1()
-                .rounded(px(4.0))
-                .bg(if checked {
-                    store.palette().accent
-                } else {
-                    store.palette().bg_elevated
-                })
-                .child(
-                    text(if checked { "已开启" } else { "已关闭" })
-                        .text_size(px(11.0))
-                        .text_color(if checked {
-                            store.palette().accent_fg
-                        } else {
-                            store.palette().text_muted
-                        }),
-                ),
-        )
-}
-
-fn step_row(
-    store: AppStore,
-    label: &'static str,
-    value: String,
-    on_dec: impl Fn() + 'static,
-    on_inc: impl Fn() + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .p_2()
-        .rounded(px(4.0))
-        .bg(move || store.palette().bg_input)
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .text_color(move || store.palette().text),
         )
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(opt_btn(store, "-", on_dec))
+                .flex_col()
+                .gap_2p5()
+                .child(group_title("默认硬件加速策略"))
                 .child(
-                    text(value)
-                        .text_size(px(12.0))
-                        .text_color(move || store.palette().text),
+                    view()
+                        .flex_row()
+                        .gap_2()
+                        .child(choice_pill(
+                            store,
+                            "自动优先硬编",
+                            move || {
+                                store.settings.with(|s| {
+                                    s.export.accel == AccelPreference::AutoHardwareThenSoftware
+                                })
+                            },
+                            move || {
+                                store.update_settings(|s| {
+                                    s.export.accel = AccelPreference::AutoHardwareThenSoftware
+                                })
+                            },
+                        ))
+                        .child(choice_pill(
+                            store,
+                            "仅硬件编码",
+                            move || {
+                                store
+                                    .settings
+                                    .with(|s| s.export.accel == AccelPreference::HardwareOnly)
+                            },
+                            move || {
+                                store.update_settings(|s| {
+                                    s.export.accel = AccelPreference::HardwareOnly
+                                })
+                            },
+                        ))
+                        .child(choice_pill(
+                            store,
+                            "仅 CPU 软编",
+                            move || {
+                                store
+                                    .settings
+                                    .with(|s| s.export.accel == AccelPreference::SoftwareOnly)
+                            },
+                            move || {
+                                store.update_settings(|s| {
+                                    s.export.accel = AccelPreference::SoftwareOnly
+                                })
+                            },
+                        )),
+                ),
+        )
+        .child(switch_row(
+            "优先硬件解码背景 PV",
+            "导出带背景视频的谱面时启用 VAAPI / NVDEC / VideoToolbox / D3D11VA 硬解",
+            move || store.settings.with(|s| s.export.hw_decode_pv),
+            move |v| store.update_settings(|s| s.export.hw_decode_pv = v),
+        ))
+}
+
+fn group_title(label: &'static str) -> impl IntoElement {
+    text(label)
+        .text_size(px(14.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(UI.text)
+}
+
+fn switch_row(
+    title: &'static str,
+    desc: &'static str,
+    checked: impl Fn() -> bool + 'static,
+    on_change: impl Fn(bool) + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            view()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .child(
+                    text(title)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(UI.text),
                 )
-                .child(opt_btn(store, "+", on_inc)),
+                .child(
+                    text(desc)
+                        .text_size(px(12.5))
+                        .text_color(UI.text_muted),
+                ),
+        )
+        .child(
+            switch()
+                .checked(checked)
+                .on_change(move |v: &bool| on_change(*v))
+                .track_class("w-10 h-[22px] p-0.5 flex flex-row items-center rounded-full bg-muted border border-border hover:border-ring/60 checked:bg-primary checked:border-primary checked:justify-end cursor-pointer transition-colors")
+                .thumb_class("w-4 h-4 rounded-full bg-white shadow"),
         )
 }
 
-fn opt_btn(
+fn slider_row(
+    label: &'static str,
+    min: f64,
+    max: f64,
+    step: f64,
+    get: impl Fn() -> f64 + Copy + 'static,
+    fmt: impl Fn(f64) -> String + 'static,
+    set: impl Fn(f64) + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .justify_between()
+                .child(
+                    text(label)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(UI.text),
+                )
+                .child(
+                    text(move || fmt(get()))
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(UI.accent),
+                ),
+        )
+        .child(
+            slider()
+                .min(min)
+                .max(max)
+                .step(step)
+                .value(move || Some(SliderValue::Single(get())))
+                .on_change(move |v: &SliderValue| set(v.start()))
+                .track_class("h-2 w-full rounded-full bg-muted")
+                .range_class("h-2 rounded-full bg-primary")
+                .thumb_class("w-4 h-4 rounded-full bg-primary border-2 border-background shadow"),
+        )
+}
+
+fn choice_pill(
     store: AppStore,
     label: &'static str,
+    active: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
+        .selected(active)
         .on_press(on_press)
-        .px_2()
-        .py_1()
-        .rounded(px(4.0))
-        .bg(move || store.palette().bg_elevated)
-        .border_1()
-        .border_color(move || store.palette().border)
+        .app_class("px-3.5 py-2 rounded-lg border border-border bg-secondary hover:bg-accent active:opacity-85 selected:bg-primary selected:border-primary selected:hover:bg-primary/90 cursor-pointer transition-colors")
         .child(
             text(label)
-                .text_size(px(11.0))
-                .text_color(move || store.palette().text),
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if active() {
+                        store.palette().accent_fg
+                    } else {
+                        store.palette().text
+                    }
+                }),
         )
 }

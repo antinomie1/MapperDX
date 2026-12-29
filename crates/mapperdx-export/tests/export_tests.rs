@@ -3,8 +3,8 @@ use std::sync::atomic::AtomicBool;
 
 use mapperdx_audio::SfxBank;
 use mapperdx_export::{
-    AccelPreference, RenderBackendPreference, VideoCodec, VideoExportConfig, export_chart_video,
-    probe_ffmpeg,
+    AccelPreference, RenderBackendPreference, VideoAspectRatio, VideoCodec, VideoExportConfig,
+    VideoQualityTier, export_chart_video, probe_ffmpeg,
 };
 use mapperdx_player::{PlayerConfig, PreparedChart};
 use mapperdx_simai::{Difficulty, MaidataDocument, ParseOptions, parse_chart};
@@ -62,4 +62,23 @@ fn probe_and_export_short_mp4_video() {
     assert_eq!(res.total_frames, 30);
     assert!(progress_ticks > 0);
     let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn aspect_ratio_presets_roundtrip() {
+    for aspect in VideoAspectRatio::ALL {
+        for tier in VideoQualityTier::ALL {
+            let (w, h) = aspect.resolution_for(tier);
+            assert_eq!(w % 2, 0);
+            assert_eq!(h % 2, 0);
+            let (inferred_a, inferred_t) = VideoAspectRatio::infer_from_dimensions(w, h);
+            assert_eq!(inferred_a, aspect);
+            assert_eq!(inferred_t, tier);
+        }
+    }
+    assert_eq!(VideoAspectRatio::Square1x1.resolution_for(VideoQualityTier::P1080), (1080, 1080));
+    assert_eq!(VideoAspectRatio::Classic4x3.resolution_for(VideoQualityTier::P1080), (1440, 1080));
+    assert_eq!(VideoAspectRatio::Wide16x9.resolution_for(VideoQualityTier::P1080), (1920, 1080));
+    assert_eq!(VideoAspectRatio::Wide16x9.resolution_for(VideoQualityTier::P1440), (2560, 1440));
+    assert_eq!(VideoAspectRatio::Vertical9x16.resolution_for(VideoQualityTier::P1080), (1080, 1920));
 }

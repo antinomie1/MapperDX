@@ -3,16 +3,22 @@
 //! 提供：
 //! - 完整 `maidata.txt` 文档模型与序列化
 //! - 完整标准 Simai 语法解析（带精确行列源码定位与诊断）
-//! - 可开关的 Alpha 扩展语法解析（默认关闭，参考 MajdataViewAlpha 规范）
+//! - 可开关的 Alpha 扩展语法解析（默认关闭）
 //! - 33 触控区与全形态 Slide 轨迹几何求解（弧长均匀参数化）
 //! - 谱面物量统计、密度曲线与常用制谱变换（镜像、旋转、拍子整理、去特效）
 
+pub mod alpha;
 pub mod document;
 pub mod geometry;
 pub mod model;
 pub mod parser;
 pub mod stats;
 pub mod transform;
+
+pub use alpha::{
+    AlphaCurve, AlphaEvent, AlphaKind, AlphaSubtitle, AlphaTarget, AlphaValue, apply_fake_flags,
+    parse_alpha_command, starts_alpha_command,
+};
 
 pub use document::{Difficulty, MaidataDocument};
 pub use geometry::{PadId, Vec2, button_angle_rad, button_pos, pad_center, pad_radius};

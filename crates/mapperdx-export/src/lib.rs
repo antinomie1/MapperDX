@@ -14,6 +14,6 @@ pub use encoder::{
     select_encoder_candidates,
 };
 pub use pipeline::{
-    ExportError, ExportProgress, ExportResult, RenderBackendPreference, VideoExportConfig,
-    export_chart_video,
+    ExportError, ExportProgress, ExportResult, RenderBackendPreference, VideoAspectRatio,
+    VideoExportConfig, VideoQualityTier, export_chart_video,
 };

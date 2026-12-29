@@ -1,19 +1,21 @@
-//! 跨平台顶部应用菜单栏（macOS 使用系统菜单栏，Linux/Windows 在窗口顶部原生绘制）。
+//! 原生顶部菜单栏与快捷操作工具栏（完整 `nsh-base::MenuBar` 语义悬停高亮 + Alpha 模式禁用无理项）。
 
 use mapperdx_simai::MirrorAxis;
-use nsh_base::menu_bar;
+use nsh_base::{button, menu_bar};
 use nsh_core::element::desktop::{MenuItem, set_application_menu};
 use nsh_core::prelude::*;
 
-use crate::state::{AppStore, BottomTab, RightBottomTab};
+use crate::state::{AppStore, BottomTab, SidebarSection};
+use crate::theme::UI;
+use crate::ui::icons::{IconKind, icon};
 
-/// 注册应用级系统菜单（供 macOS 系统栏和 Linux/Windows `MenuBar` 共用）。
 pub fn register_app_menu(store: AppStore) {
     effect(move || {
         let alpha_on = store.settings.with(|s| s.enable_alpha_syntax);
-        let muri_overlay = store.settings.with(|s| s.player.show_muri_overlay);
+        let muri_overlay = !alpha_on && store.settings.with(|s| s.player.show_muri_overlay);
         let sidebar_on = store.show_sidebar.get();
         let bottom_on = store.show_bottom.get();
+        let right_bottom_on = store.show_right_bottom.get();
 
         let menus = vec![
             MenuItem::submenu(
@@ -35,10 +37,10 @@ pub fn register_app_menu(store: AppStore) {
                         .shortcut("Mod+Shift+S")
                         .on_select(move || store.save_maidata_dialog(true)),
                     MenuItem::separator(),
-                    MenuItem::new("导出视频 (硬编/软编)...")
+                    MenuItem::new("导出视频 (硬编 / 软编)...")
                         .shortcut("Mod+E")
-                        .on_select(move || store.export_video_dialog()),
-                    MenuItem::new("导出纯净 Simai（去除 Alpha 特效）...")
+                        .on_select(move || store.export_modal_open.set(true)),
+                    MenuItem::new("导出纯净 Simai（移除 Alpha 特效）...")
                         .on_select(move || store.export_plain_simai_dialog()),
                 ],
             ),
@@ -52,14 +54,11 @@ pub fn register_app_menu(store: AppStore) {
                     MenuItem::new("中心 180° 翻转")
                         .on_select(move || store.apply_mirror(MirrorAxis::Rotate180)),
                     MenuItem::separator(),
-                    MenuItem::new("顺时针旋转 +1 键")
-                        .on_select(move || store.apply_rotate(1)),
-                    MenuItem::new("逆时针旋转 -1 键")
-                        .on_select(move || store.apply_rotate(-1)),
+                    MenuItem::new("顺时针旋转 +1 键").on_select(move || store.apply_rotate(1)),
+                    MenuItem::new("逆时针旋转 -1 键").on_select(move || store.apply_rotate(-1)),
                     MenuItem::separator(),
-                    MenuItem::new("按小节整理排版")
-                        .on_select(move || store.apply_format_beats()),
-                    MenuItem::new("移除当前谱面 Alpha 特效")
+                    MenuItem::new("按小节整理排版").on_select(move || store.apply_format_beats()),
+                    MenuItem::new("剥离 Alpha 扩展语法")
                         .on_select(move || store.apply_strip_alpha()),
                 ],
             ),
@@ -69,8 +68,7 @@ pub fn register_app_menu(store: AppStore) {
                     MenuItem::new("播放 / 暂停")
                         .shortcut("Space")
                         .on_select(move || store.toggle_play()),
-                    MenuItem::new("停止并回到起点")
-                        .on_select(move || store.stop_play()),
+                    MenuItem::new("停止并回到起点").on_select(move || store.stop_play()),
                     MenuItem::separator(),
                     MenuItem::new("快退 2 秒").on_select(move || store.step_time(-2.0)),
                     MenuItem::new("快进 2 秒").on_select(move || store.step_time(2.0)),
@@ -83,14 +81,24 @@ pub fn register_app_menu(store: AppStore) {
             MenuItem::submenu(
                 "分析",
                 [
-                    MenuItem::new("立即运行无理分析")
-                        .shortcut("F5")
-                        .on_select(move || store.run_muri_now()),
-                    MenuItem::new("播放器叠加无理触控区")
-                        .checked(muri_overlay)
-                        .on_select(move || store.toggle_muri_overlay()),
+                    MenuItem::new(if alpha_on {
+                        "运行无理分析（Alpha 下已禁用）"
+                    } else {
+                        "运行无理分析"
+                    })
+                    .shortcut("F5")
+                    .disabled(alpha_on)
+                    .on_select(move || store.run_muri_now()),
+                    MenuItem::new(if alpha_on {
+                        "播放器叠加无理垫片（Alpha 下已禁用）"
+                    } else {
+                        "播放器叠加无理垫片"
+                    })
+                    .checked(muri_overlay)
+                    .disabled(alpha_on)
+                    .on_select(move || store.toggle_muri_overlay()),
                     MenuItem::separator(),
-                    MenuItem::new("启用 Alpha 扩展语法（MajdataViewAlpha）")
+                    MenuItem::new("启用 Alpha 扩展语法")
                         .checked(alpha_on)
                         .on_select(move || store.toggle_alpha_syntax()),
                 ],
@@ -98,23 +106,27 @@ pub fn register_app_menu(store: AppStore) {
             MenuItem::submenu(
                 "视图",
                 [
-                    MenuItem::new("显示左侧栏")
+                    MenuItem::new("显示左侧边栏")
                         .checked(sidebar_on)
                         .on_select(move || store.show_sidebar.set(!sidebar_on)),
-                    MenuItem::new("显示底部频谱与日志区")
+                    MenuItem::new("显示底部波形与日志区")
                         .checked(bottom_on)
                         .on_select(move || store.show_bottom.set(!bottom_on)),
+                    MenuItem::new("显示右侧统计与无理区")
+                        .checked(right_bottom_on)
+                        .on_select(move || store.show_right_bottom.set(!right_bottom_on)),
                     MenuItem::separator(),
-                    MenuItem::new("切换到频谱图与时间轴").on_select(move || {
+                    MenuItem::new("聚焦波形与时间轴").on_select(move || {
                         store.show_bottom.set(true);
                         store.bottom_tab.set(BottomTab::Timeline);
                     }),
-                    MenuItem::new("切换到日志输出").on_select(move || {
+                    MenuItem::new("聚焦日志控制台").on_select(move || {
                         store.show_bottom.set(true);
                         store.bottom_tab.set(BottomTab::Logs);
                     }),
-                    MenuItem::new("切换到视频导出面板").on_select(move || {
-                        store.right_bottom_tab.set(RightBottomTab::Export);
+                    MenuItem::new("打开诊断面板").on_select(move || {
+                        store.show_sidebar.set(true);
+                        store.sidebar_section.set(SidebarSection::Diagnostics);
                     }),
                 ],
             ),
@@ -130,78 +142,126 @@ pub fn register_app_menu(store: AppStore) {
     });
 }
 
-/// 窗口顶部菜单栏 + 紧凑快捷状态条。
+/// 顶部菜单与工具栏（左：品牌 + 原生主题化菜单栏；中：工程与难度状态药丸；右：布局/导出/齿轮设置）。
 pub fn top_menu_bar(store: AppStore) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
         .justify_between()
-        .h(px(34.0))
-        .px_2()
-        .bg(move || store.palette().bg_panel)
+        .h(px(42.0))
+        .px_3p5()
+        .bg(UI.bg_activity)
         .border_b_1()
-        .border_color(move || store.palette().border)
+        .border_color(UI.border)
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap_3()
                 .child(
                     text("MapperDX")
                         .font_weight(FontWeight::BOLD)
-                        .text_size(px(13.0))
-                        .text_color(move || store.palette().accent),
+                        .text_size(px(15.0))
+                        .text_color(UI.accent),
                 )
-                .child(menu_bar()),
+                .child(
+                    menu_bar()
+                        .title_class("px-3 py-1.5 text-[13.5px] font-medium rounded-md cursor-pointer text-foreground hover:bg-accent hover:text-accent-foreground aria-expanded:bg-accent aria-expanded:text-accent-foreground transition-colors")
+                        .popup_class("min-w-[248px] p-1.5 rounded-xl bg-popover text-popover-foreground border border-border shadow-xl")
+                        .item_class("flex flex-row items-center gap-2.5 px-3 py-2 text-[13.5px] rounded-lg cursor-pointer text-popover-foreground hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground disabled:opacity-40 transition-colors")
+                        .shortcut_class("ml-auto pl-6 text-xs text-muted-foreground")
+                        .check_class("w-4 text-sm font-bold text-primary")
+                        .separator_class("my-1.5 h-px bg-border"),
+                ),
         )
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .px_3p5()
+                .py_1()
+                .rounded(px(8.0))
+                .bg(UI.bg_panel)
+                .border_1()
+                .border_color(UI.border)
                 .child(
                     text(move || {
                         let doc = store.document.get();
                         let diff = store.active_difficulty.get();
-                        let dirty = if store.dirty.get() { " *" } else { "" };
-                        let alpha = if store.settings.with(|s| s.enable_alpha_syntax) {
-                            " | Alpha"
+                        let lv = doc.slot(diff).level.clone();
+                        let dirty = if store.dirty.get() { " •" } else { "" };
+                        if lv.is_empty() {
+                            format!("{} — {}{dirty}", doc.title, diff.label())
                         } else {
-                            ""
-                        };
-                        format!("{} [{}]{dirty}{alpha}", doc.title, diff.label())
+                            format!("{} — {} Lv.{lv}{dirty}", doc.title, diff.label())
+                        }
                     })
-                    .text_size(px(12.0))
-                    .text_color(move || store.palette().text_muted),
-                )
-                .child(top_pill_button(store, "无理检测", move || {
-                    store.run_muri_now()
-                }))
-                .child(top_pill_button(store, "导出视频", move || {
-                    store.right_bottom_tab.set(RightBottomTab::Export);
-                }))
-                .child(top_pill_button(store, "设置", move || {
-                    store.settings_open.set(true);
-                })),
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(UI.text),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(top_icon_btn(
+                    store,
+                    IconKind::SidebarToggle,
+                    "切换侧边栏",
+                    move || store.show_sidebar.get(),
+                    move || {
+                        let v = store.show_sidebar.get_untracked();
+                        store.show_sidebar.set(!v);
+                    },
+                ))
+                .child(top_icon_btn(
+                    store,
+                    IconKind::BottomToggle,
+                    "切换底部波形与日志区",
+                    move || store.show_bottom.get(),
+                    move || {
+                        let v = store.show_bottom.get_untracked();
+                        store.show_bottom.set(!v);
+                    },
+                ))
+                .child(view().w(px(1.0)).h(px(18.0)).mx_1().bg(UI.border))
+                .child(top_icon_btn(
+                    store,
+                    IconKind::Video,
+                    "导出视频",
+                    move || store.export_modal_open.get(),
+                    move || store.export_modal_open.set(true),
+                ))
+                .child(top_icon_btn(
+                    store,
+                    IconKind::Settings,
+                    "偏好设置",
+                    move || store.settings_open.get(),
+                    move || store.settings_open.set(true),
+                )),
         )
 }
 
-fn top_pill_button(
+fn top_icon_btn(
     store: AppStore,
+    kind: IconKind,
     label: &'static str,
+    active: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    nsh_base::button()
+    button()
+        .accessibility_label(Some(SharedString::from(label)))
+        .selected(active)
         .on_press(on_press)
-        .px_2()
-        .py_1()
-        .rounded(px(4.0))
-        .bg(move || store.palette().bg_elevated)
-        .border_1()
-        .border_color(move || store.palette().border)
-        .child(
-            text(label)
-                .text_size(px(11.0))
-                .text_color(move || store.palette().text),
-        )
+        .app_class("w-8 h-8 flex items-center justify-center rounded-md bg-transparent hover:bg-accent active:opacity-80 selected:bg-secondary selected:border selected:border-border selected:hover:bg-accent cursor-pointer transition-colors")
+        .child(icon(kind, 16.0, move || {
+            if active() {
+                store.palette().accent
+            } else {
+                store.palette().text_muted
+            }
+        }))
 }

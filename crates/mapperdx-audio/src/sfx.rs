@@ -34,7 +34,7 @@ impl SfxKind {
         Self::Clock,
     ];
 
-    /// 兼容上游 Majdata / MiaCode 音效包文件名。
+    /// 兼容常见街机音效包文件名。
     pub fn file_candidates(self) -> &'static [&'static str] {
         match self {
             Self::Answer => &["answer.wav", "answer.ogg"],

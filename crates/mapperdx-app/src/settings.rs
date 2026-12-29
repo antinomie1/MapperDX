@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 /// 持久化到系统配置目录的完整应用设置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
-    /// UI 主题 ID：`dark` / `light` / `catppuccin_mocha` / `nord` / `dracula` / `tokyo_night`
+    /// UI 主题 ID：`dark` / `light`
     pub theme_id: String,
-    /// 是否开启 Alpha 扩展语法（默认关闭，参考 Jian04/MajdataViewAlpha）
+    /// 是否开启 Alpha 扩展语法（默认关闭）
     pub enable_alpha_syntax: bool,
     /// 编辑谱面时是否自动运行无理检测
     pub auto_muri_analysis: bool,
@@ -39,7 +39,7 @@ impl Default for AppSettings {
             theme_id: "dark".to_owned(),
             enable_alpha_syntax: false,
             auto_muri_analysis: true,
-            editor_font_size: 13.5,
+            editor_font_size: 14.5,
             editor_soft_wrap: false,
             custom_sfx_dir: None,
             player: PlayerConfig::default(),
@@ -62,7 +62,9 @@ impl AppSettings {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        cfg.theme_id = crate::theme::normalize_theme_id(&cfg.theme_id).to_owned();
+        cfg
     }
 
     pub fn save(&self) -> Result<(), String> {

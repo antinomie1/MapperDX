@@ -4,6 +4,10 @@
 
 use std::process::ExitCode;
 
+use mapperdx_app::settings::AppSettings;
+use mapperdx_app::theme::palette_by_id;
+use nsh_core::platform::Appearance;
+
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as platform;
 #[cfg(target_os = "macos")]
@@ -21,13 +25,22 @@ fn main() -> ExitCode {
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
+        let settings = AppSettings::load();
+        let pal = palette_by_id(&settings.theme_id);
+        let appearance = if pal.dark {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        };
+
         let _ = platform::run_app(
             platform::AppSource::Rust(platform::Root::of::<mapperdx_app::App>()),
             platform::AppOptions {
                 title: "MapperDX - maimaiDX 制谱器".to_owned(),
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 app_id: "io.mapperdx.editor".to_owned(),
-                size: (1440, 860),
+                size: (1520, 900),
+                appearance,
                 ..Default::default()
             },
         );

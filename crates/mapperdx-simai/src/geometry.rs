@@ -445,22 +445,34 @@ pub fn sample_segment_points(seg: &SlideSegment, out: &mut Vec<Vec2>) {
             push_line(out, p_start, Vec2::ZERO, 14);
             push_line(out, Vec2::ZERO, p_end, 14);
         }
-        SlideShape::GrandV { mid_lane } => {
-            let mid = button_pos(*mid_lane);
-            push_line(out, p_start, mid, 16);
-            push_line(out, mid, p_end, 16);
+        SlideShape::GrandV { mid } => {
+            let mp = endpoint_pos(*mid);
+            push_line(out, p_start, mp, 16);
+            push_line(out, mp, p_end, 16);
         }
-        SlideShape::LoopP => {
+        SlideShape::LoopP | SlideShape::RevLoopQ => {
             // 绕圆心逆时针小圆
             push_tangent_loop(out, p_start, p_end, Vec2::ZERO, 0.34, true);
         }
-        SlideShape::LoopQ => {
+        SlideShape::LoopQ | SlideShape::RevLoopP => {
             // 绕圆心顺时针小圆
             push_tangent_loop(out, p_start, p_end, Vec2::ZERO, 0.34, false);
         }
+        SlideShape::OrbitP { orbit } | SlideShape::OrbitQ { orbit } => {
+            let ccw = matches!(seg.shape, SlideShape::OrbitP { .. });
+            let (center, radius) = match *orbit {
+                0 => (Vec2::ZERO, (3.0 * PI / 8.0).cos()),
+                9 => (Vec2::ZERO, 1.0),
+                1..=8 => {
+                    let r = (PI / 8.0).cos() * 0.5;
+                    (Vec2::from_polar(r, de_angle_rad(*orbit)), r)
+                }
+                _ => (Vec2::ZERO, 0.34),
+            };
+            push_tangent_loop(out, p_start, p_end, center, radius, ccw);
+        }
         SlideShape::BigLoopP | SlideShape::BigLoopQ => {
             let ccw = matches!(seg.shape, SlideShape::BigLoopP);
-            // pp/qq 绕偏心大圆（圆心偏向起点方向内侧）
             let start_ang = p_start.angle();
             let offset_ang = if ccw {
                 start_ang - PI * 0.25
@@ -471,38 +483,37 @@ pub fn sample_segment_points(seg: &SlideSegment, out: &mut Vec<Vec2>) {
             push_tangent_loop(out, p_start, p_end, center, 0.45, ccw);
         }
         SlideShape::ThunderS | SlideShape::ThunderZ => {
-            // 闪电型：三段折线，经由中轴两侧拐点
             let is_z = matches!(seg.shape, SlideShape::ThunderZ);
-            let a0 = p_start.angle();
             let dir = p_end.sub(p_start).normalized();
             let perp = if is_z {
                 Vec2::new(-dir.y, dir.x)
             } else {
                 Vec2::new(dir.y, -dir.x)
             };
-            let _ = a0;
             let mid1 = p_start.lerp(p_end, 0.33).add(perp.scale(0.32));
             let mid2 = p_start.lerp(p_end, 0.67).sub(perp.scale(0.32));
             push_line(out, p_start, mid1, 10);
             push_line(out, mid1, mid2, 12);
             push_line(out, mid2, p_end, 10);
         }
-        SlideShape::SpiralLeft | SlideShape::SpiralRight => {
-            // Alpha 螺旋滑星：绕中心旋转一圈并平滑插值半径
-            let cw = matches!(seg.shape, SlideShape::SpiralRight);
+        SlideShape::SpiralLeft { loops } | SlideShape::SpiralRight { loops } => {
+            let cw = matches!(seg.shape, SlideShape::SpiralRight { .. });
+            let n_loops = (*loops).max(1) as f64;
             let a0 = p_start.angle();
             let a1 = p_end.angle();
             let base_d = directed_angle_delta(a0, a1, cw);
-            let delta = if cw { base_d + TAU } else { base_d - TAU };
+            let delta = if cw {
+                base_d + TAU * (n_loops - 1.0)
+            } else {
+                base_d - TAU * (n_loops - 1.0)
+            };
             let r0 = p_start.len();
             let r1 = p_end.len();
-            let steps = 72;
+            let steps = (48.0 * n_loops).round() as usize;
             let start_i = if out.is_empty() { 0 } else { 1 };
             for i in start_i..=steps {
                 let t = i as f64 / steps as f64;
-                // 中段向内收缩再回升，形成螺旋感
-                let inward = (t * PI).sin() * 0.55;
-                let r = (r0 + (r1 - r0) * t) * (1.0 - inward);
+                let r = r0 + (r1 - r0) * t;
                 let a = a0 + delta * t;
                 out.push(Vec2::from_polar(r, a));
             }

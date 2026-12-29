@@ -113,7 +113,7 @@ impl MuriReport {
         self.summary = s;
     }
 
-    /// 生成可读中文文本报告（对齐 MaiMuriDX 习惯，附带 `分:秒F帧` 时间戳）。
+    /// 生成可读中文文本报告（附带 `分:秒F帧` 时间戳）。
     pub fn format_text_report(&self) -> String {
         if self.diagnostics.is_empty() {
             return "未检测到任何无理配置。".to_owned();

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::alpha::AlphaEvent;
 use crate::geometry::PadId;
 
 /// 源码定位信息（字节偏移与 1-based 行列号）。
@@ -29,7 +30,7 @@ pub struct Diagnostic {
     pub severity: DiagnosticSeverity,
     pub span: SourceSpan,
     pub message: String,
-    /// 对应谱面时间（秒），若已知
+    /// 对应谱面时间（毫秒），若已知
     pub time_sec: Option<i64>,
 }
 
@@ -43,43 +44,6 @@ pub enum NoteKind {
     TouchHold,
     /// Alpha 噪域事件（如 `XD1[8:1]`），不计物量与分数
     NoiseZone,
-}
-
-/// Slide 路径形状。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SlideShape {
-    /// 直线 `-`
-    Straight,
-    /// 短弧 `^`（自动选最短圆弧）
-    ShortArc,
-    /// 逆时针/左侧大弧 `<`
-    ArcLeft,
-    /// 顺时针/右侧大弧 `>`
-    ArcRight,
-    /// 中心折线 `v`
-    CenterV,
-    /// 逆时针绕心圆弧 `p`
-    LoopP,
-    /// 顺时针绕心圆弧 `q`
-    LoopQ,
-    /// 逆时针闪电 `s`
-    ThunderS,
-    /// 顺时针闪电 `z`
-    ThunderZ,
-    /// 扇形 Wifi `w`
-    Wifi,
-    /// 指定拐点折线 `V`（经过 `mid_lane`）
-    GrandV { mid_lane: u8 },
-    /// 逆时针大绕环 `pp`
-    BigLoopP,
-    /// 顺时针大绕环 `qq`
-    BigLoopQ,
-    /// Alpha 螺旋滑星 `<<`
-    SpiralLeft,
-    /// Alpha 螺旋滑星 `>>`
-    SpiralRight,
-    /// Alpha SlideCode 路径指令序列（如 `1A3B5K7`）
-    SlideCode { code: String },
 }
 
 /// Slide 端点（支持标准 1-8 键，以及 Alpha 的 D 区键与触控区端点）。
@@ -100,6 +64,66 @@ impl SlideEndpoint {
             _ => None,
         }
     }
+
+    pub fn lane_or_zero(self) -> u8 {
+        match self {
+            Self::Button(b) | Self::DButton(b) => b,
+            Self::Touch(p) => p.index,
+        }
+    }
+
+    pub fn is_d_zone(self) -> bool {
+        matches!(self, Self::DButton(_))
+    }
+
+    pub fn is_touch(self) -> bool {
+        matches!(self, Self::Touch(_))
+    }
+}
+
+/// Slide 路径形状（完整覆盖标准 Simai 与 Alpha 扩展轨迹）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlideShape {
+    /// 直线 `-`
+    Straight,
+    /// 短弧 `^`（自动选最短圆弧）
+    ShortArc,
+    /// 逆时针/左侧弧 `<`
+    ArcLeft,
+    /// 顺时针/右侧弧 `>`
+    ArcRight,
+    /// 中心折线 `v`
+    CenterV,
+    /// 逆时针绕心圆弧 `p`
+    LoopP,
+    /// 顺时针绕心圆弧 `q`
+    LoopQ,
+    /// 逆时针闪电 `s`
+    ThunderS,
+    /// 顺时针闪电 `z`
+    ThunderZ,
+    /// 扇形 Wifi `w`
+    Wifi,
+    /// 指定拐点折线 `V`（经过 `mid`）
+    GrandV { mid: SlideEndpoint },
+    /// 逆时针大绕环 `pp`
+    BigLoopP,
+    /// 顺时针大绕环 `qq`
+    BigLoopQ,
+    /// Alpha 反向绕环 `rp`
+    RevLoopP,
+    /// Alpha 反向绕环 `rq`
+    RevLoopQ,
+    /// Alpha 指定绕行圆 `P0..P9`
+    OrbitP { orbit: u8 },
+    /// Alpha 指定绕行圆 `Q0..Q9`
+    OrbitQ { orbit: u8 },
+    /// Alpha 连续多圈左旋 `<<`, `<<<`...
+    SpiralLeft { loops: u8 },
+    /// Alpha 连续多圈右旋 `>>`, `>>>`...
+    SpiralRight { loops: u8 },
+    /// Alpha SlideCode 路径指令序列（如 `A3B5P0K`）
+    SlideCode { code: String },
 }
 
 /// 单段 Slide 轨迹（链式 Slide 由多个 `SlideSegment` 顺序拼接）。
@@ -108,6 +132,9 @@ pub struct SlideSegment {
     pub shape: SlideShape,
     pub start: SlideEndpoint,
     pub end: SlideEndpoint,
+    /// 若该段独立指定了时长（如 `1-3[8:1]-5[8:1]`），记录该段滑动时长（秒）
+    #[serde(default)]
+    pub duration_sec: Option<f64>,
 }
 
 /// 单条完整的 Slide 轨迹（同头多条 Slide 会包含多个 `SlideTrack`）。
@@ -116,7 +143,7 @@ pub struct SlideTrack {
     pub segments: Vec<SlideSegment>,
     /// 引导星等待时长（秒，默认 1 拍）
     pub wait_sec: f64,
-    /// 引导星滑动时长（秒）
+    /// 引导星总滑动时长（秒）
     pub duration_sec: f64,
     /// 滑星本体是否为 Break（`b` 写在滑星尾）
     pub is_break: bool,
@@ -124,6 +151,12 @@ pub struct SlideTrack {
     pub is_ex: bool,
     /// 是否为地雷滑星（Alpha `m`）
     pub is_mine: bool,
+    /// Alpha：该滑条轨道是否为假轨（由 `<FAKE*...>` 决定）
+    #[serde(default)]
+    pub is_fake: bool,
+    /// Alpha：该滑条分支的独立贴图覆盖（`~[bar.png]`）
+    #[serde(default)]
+    pub image_override: Option<String>,
     /// 原始文本片段（用于诊断展示）
     pub raw: String,
 }
@@ -144,6 +177,28 @@ impl SlideTrack {
     pub fn end_endpoint(&self) -> Option<SlideEndpoint> {
         self.segments.last().map(|s| s.end)
     }
+
+    pub fn uses_extended_geometry(&self) -> bool {
+        self.segments.iter().any(|s| {
+            s.start.is_d_zone()
+                || s.start.is_touch()
+                || s.end.is_d_zone()
+                || s.end.is_touch()
+                || matches!(
+                    s.shape,
+                    SlideShape::RevLoopP
+                        | SlideShape::RevLoopQ
+                        | SlideShape::OrbitP { .. }
+                        | SlideShape::OrbitQ { .. }
+                        | SlideShape::SpiralLeft { .. }
+                        | SlideShape::SpiralRight { .. }
+                        | SlideShape::SlideCode { .. }
+                        | SlideShape::GrandV {
+                            mid: SlideEndpoint::DButton(_) | SlideEndpoint::Touch(_)
+                        }
+                )
+        })
+    }
 }
 
 /// 单个音符对象（统一覆盖标准 Simai 与 Alpha 扩展属性）。
@@ -158,7 +213,7 @@ pub struct Note {
     pub group_index: usize,
     /// 外圈键位 1..=8（Touch/NoiseZone 时可为 0 或对应方位号）
     pub lane: u8,
-    /// 触控区标识（Touch / TouchHold / NoiseZone 使用）
+    /// 触控区标识（Touch / TouchHold / NoiseZone / TouchSlide 使用）
     pub touch_pad: Option<PadId>,
     /// Hold / TouchHold / NoiseZone 持续时长（秒）
     pub hold_sec: f64,
@@ -186,14 +241,21 @@ pub struct Note {
     pub is_d_lane: bool,
     /// Alpha：是否为地雷音符 (`m`)
     pub is_mine: bool,
-    /// Alpha：是否为假音符（由 `<FAKE*TRUE>` 控制）
+    /// Alpha：头部是否为假音符（由 `<FAKE*...>` 或借用轨迹决定）
     pub is_fake: bool,
     /// Alpha：独立皮肤覆盖路径（`~[xxx.png]`）
     pub skin_override: Option<String>,
-    /// 当前生效的 HS 流速倍率
+    /// Alpha：A/B/D/E 普通 Touch 的自定义极径覆盖（`~[0..10]`，单位为世界坐标）
+    #[serde(default)]
+    pub touch_radius: Option<f64>,
+    /// Alpha：借用轨迹载体（`1~[1-5[4:1]]`、`1h[4:1]~[1>5[2:1]]`）
+    #[serde(default)]
+    pub borrowed_track: Option<SlideTrack>,
+    /// 当前生效的标准 Simai HS 流速倍率
     pub hs: f64,
-    /// 当前生效的 Alpha 音符视觉覆盖快照
-    pub alpha_visual: AlphaNoteVisual,
+    /// Alpha 独立音符流编号（主流为 0，每个 `@* ... *@` / `@{...}` 递增）
+    #[serde(default)]
+    pub stream: i32,
     /// 源码定位
     pub span: SourceSpan,
     /// 原始音符文本
@@ -203,6 +265,9 @@ pub struct Note {
 impl Note {
     /// 音符的视觉/逻辑结束时刻（秒）。
     pub fn end_time_sec(&self) -> f64 {
+        if let Some(bt) = &self.borrowed_track {
+            return self.time_sec + bt.duration_sec.max(0.01);
+        }
         match self.kind {
             NoteKind::Hold | NoteKind::TouchHold | NoteKind::NoiseZone => {
                 self.time_sec + self.hold_sec.max(0.0)
@@ -218,35 +283,10 @@ impl Note {
 
     /// 该音符是否计入标准物量与分数。
     pub fn counts_for_score(&self) -> bool {
-        !self.is_fake && !self.is_mine && self.kind != NoteKind::NoiseZone
-    }
-}
-
-/// Alpha 音符级视觉与运动覆盖参数。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AlphaNoteVisual {
-    pub sv: f64,
-    pub spawn_radius: Option<f64>,
-    pub destroy_radius: Option<f64>,
-    pub bounce_sec: Option<f64>,
-    pub color: Option<[f32; 4]>,
-    pub scale: [f32; 2],
-    pub alpha: f32,
-    pub angle_deg: f32,
-}
-
-impl Default for AlphaNoteVisual {
-    fn default() -> Self {
-        Self {
-            sv: 1.0,
-            spawn_radius: None,
-            destroy_radius: None,
-            bounce_sec: None,
-            color: None,
-            scale: [1.0, 1.0],
-            alpha: 1.0,
-            angle_deg: 0.0,
-        }
+        !self.is_fake
+            && !self.is_mine
+            && self.borrowed_track.is_none()
+            && self.kind != NoteKind::NoiseZone
     }
 }
 
@@ -288,195 +328,6 @@ pub struct TimeSignatureMark {
     pub span: SourceSpan,
 }
 
-/// Alpha 滤镜/画面特效类型（与 MajdataViewAlpha 对齐）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum AlphaEffectKind {
-    Gaussian,
-    Neon,
-    Trail,
-    Fade,
-    Flash,
-    Brightness,
-    Saturation,
-    Contrast,
-    Rainbow,
-    Vignette,
-    Zoom,
-    Glitch,
-    TvNoise,
-    Hue,
-    Tint,
-    Move,
-    Rotate,
-    Flip,
-    Shake,
-    Shatter,
-    RadialBlur,
-    Ripple,
-    Pixelate,
-    LensDistort,
-    Split,
-    Kaleidoscope,
-    Bloom,
-    Invert,
-    Posterize,
-}
-
-impl AlphaEffectKind {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name.to_ascii_uppercase().as_str() {
-            "GAUSSIAN" => Some(Self::Gaussian),
-            "NEON" => Some(Self::Neon),
-            "TRAIL" => Some(Self::Trail),
-            "FADE" => Some(Self::Fade),
-            "FLASH" => Some(Self::Flash),
-            "BRIGHTNESS" => Some(Self::Brightness),
-            "SATURATION" => Some(Self::Saturation),
-            "CONTRAST" => Some(Self::Contrast),
-            "RAINBOW" => Some(Self::Rainbow),
-            "VIGNETTE" => Some(Self::Vignette),
-            "ZOOM" => Some(Self::Zoom),
-            "GLITCH" => Some(Self::Glitch),
-            "TVNOISE" => Some(Self::TvNoise),
-            "HUE" => Some(Self::Hue),
-            "TINT" => Some(Self::Tint),
-            "MOVE" => Some(Self::Move),
-            "ROTATE" => Some(Self::Rotate),
-            "FLIP" => Some(Self::Flip),
-            "SHAKE" => Some(Self::Shake),
-            "SHATTER" => Some(Self::Shatter),
-            "RADIALBLUR" => Some(Self::RadialBlur),
-            "RIPPLE" => Some(Self::Ripple),
-            "PIXELATE" => Some(Self::Pixelate),
-            "LENSDISTORT" => Some(Self::LensDistort),
-            "SPLIT" => Some(Self::Split),
-            "KALEIDOSCOPE" => Some(Self::Kaleidoscope),
-            "BLOOM" => Some(Self::Bloom),
-            "INVERT" => Some(Self::Invert),
-            "POSTERIZE" => Some(Self::Posterize),
-            _ => None,
-        }
-    }
-}
-
-/// Alpha 滤镜/特效触发模式。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum AlphaEffectMode {
-    /// 状态开启并平滑过渡到目标值
-    StateOn { transition_sec: f64 },
-    /// 状态关闭并平滑归零
-    StateOff { transition_sec: f64 },
-    /// 瞬时触发并在持续时间后恢复
-    Instant { duration_sec: f64 },
-    /// 包络（进入/保持/退出）
-    Envelope {
-        attack_sec: f64,
-        hold_sec: f64,
-        release_sec: f64,
-    },
-}
-
-/// Alpha 画面滤镜事件。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AlphaEffectEvent {
-    pub time_sec: f64,
-    pub kind: AlphaEffectKind,
-    pub mode: AlphaEffectMode,
-    /// 主强度（或角度/缩放）
-    pub intensity: f32,
-    /// 次参数（例如 Move 的 Y、Shake 的频率、Tint 透明度等）
-    pub secondary: f32,
-    /// 附加颜色（Tint 等）
-    pub color: Option<[f32; 4]>,
-    /// 附加开关（例如 Vignette 软边、Rotate 是否同步旋转 PV、Flip 仅音符层）
-    pub flag: bool,
-    pub span: SourceSpan,
-}
-
-/// Alpha 字幕样式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SubtitleStyle {
-    Fade,
-    Typewriter,
-}
-
-/// Alpha 字幕事件（`<TEXT*(...)>`）。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AlphaSubtitleEvent {
-    pub time_sec: f64,
-    pub duration_sec: f64,
-    pub text: String,
-    pub x: f32,
-    pub y: f32,
-    pub size: f32,
-    pub font: String,
-    pub index: u32,
-    pub style: SubtitleStyle,
-    pub transition_sec: f64,
-    pub color: [f32; 4],
-    pub origin_center: bool,
-    pub span: SourceSpan,
-}
-
-/// Alpha 显示与媒体控制事件。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum AlphaDisplayEventKind {
-    JudgeLineColor {
-        color: [f32; 4],
-        transition_sec: f64,
-    },
-    JudgeLineStyle {
-        style_id: u16,
-        transition_sec: f64,
-    },
-    JudgeLineExpand {
-        enabled: bool,
-        transition_sec: f64,
-        clockwise: bool,
-    },
-    ShowJudgeInfo {
-        enabled: bool,
-        transition_sec: f64,
-    },
-    ShowComboInfo {
-        enabled: bool,
-        transition_sec: f64,
-    },
-    ShowJudgeText {
-        enabled: bool,
-        transition_sec: f64,
-    },
-    OuterBrightness {
-        value: f32,
-        transition_sec: f64,
-    },
-    InnerBrightness {
-        value: f32,
-        transition_sec: f64,
-    },
-    ComboDisplay {
-        mode: String,
-        transition_sec: f64,
-    },
-    Audio {
-        enabled: bool,
-        path: Option<String>,
-    },
-    PvOverlay {
-        enabled: bool,
-        path: Option<String>,
-        transition_sec: f64,
-    },
-}
-
-/// 带时间戳的 Alpha 显示/媒体事件。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AlphaDisplayEvent {
-    pub time_sec: f64,
-    pub kind: AlphaDisplayEventKind,
-    pub span: SourceSpan,
-}
-
 /// 解析后的完整谱面对象。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Chart {
@@ -494,12 +345,9 @@ pub struct Chart {
     pub duration_sec: f64,
     /// Alpha 是否在本谱面中被启用
     pub alpha_enabled: bool,
-    /// Alpha 画面滤镜事件
-    pub alpha_effects: Vec<AlphaEffectEvent>,
-    /// Alpha 字幕事件
-    pub alpha_subtitles: Vec<AlphaSubtitleEvent>,
-    /// Alpha 显示与媒体事件
-    pub alpha_display_events: Vec<AlphaDisplayEvent>,
+    /// 规范化 Alpha 指令事件流（按源码顺序保存，覆盖全部音符/滤镜/字幕/显示/媒体命令）
+    #[serde(default)]
+    pub alpha_events: Vec<AlphaEvent>,
     /// Alpha 拍号标记
     pub time_signatures: Vec<TimeSignatureMark>,
 }

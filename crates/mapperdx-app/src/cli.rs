@@ -7,10 +7,11 @@ use std::sync::atomic::AtomicBool;
 
 use mapperdx_audio::{SfxBank, decode_audio_file};
 use mapperdx_export::{
-    AccelPreference, VideoCodec, VideoExportConfig, export_chart_video, probe_ffmpeg,
+    AccelPreference, VideoAspectRatio, VideoCodec, VideoExportConfig, VideoQualityTier,
+    export_chart_video, probe_ffmpeg,
 };
 use mapperdx_muri::{MuriConfig, analyze_muri};
-use mapperdx_player::{PlayerConfig, PreparedChart};
+use mapperdx_player::{CenterDisplayMode, PlayerConfig, PreparedChart};
 use mapperdx_simai::{Difficulty, MaidataDocument, ParseOptions, compute_stats, parse_chart};
 
 /// 若命令行传入子命令则执行并退出；无参数时返回 `None` 以启动图形界面。
@@ -51,13 +52,13 @@ pub fn try_run_cli(args: &[String]) -> Option<ExitCode> {
 
 fn print_help() {
     println!(
-        "MapperDX - 高性能跨平台 maimaiDX 制谱器 (MIT)\n\n\
+        "MapperDX - 高性能跨平台 maimaiDX 制谱器 (GPL-3.0)\n\n\
          用法:\n\
            mapperdx                                     启动图形界面\n\
            mapperdx encoders                            探测可用硬编/软编与硬解后端\n\
            mapperdx check <maidata.txt> [--diff 5] [--alpha]\n\
                                                         解析谱面、输出统计与无理分析报告\n\
-           mapperdx export <maidata.txt> -o <out.mp4> [--diff 5] [--width 1080] [--height 1080] [--fps 60] [--codec h264|h265|vp9|gif] [--accel auto|hw|sw] [--alpha]\n\
+           mapperdx export <maidata.txt> -o <out.mp4> [--diff 5] [--aspect 1:1|4:3|16:9|9:16] [--res 720p|1080p|1440p] [--width W --height H] [--fps 60] [--codec h264|h265|vp9|gif] [--accel auto|hw|sw] [--alpha]\n\
                                                         离线渲染并导出带音频谱面视频"
     );
 }
@@ -92,7 +93,11 @@ fn cmd_check(args: &[String]) -> ExitCode {
         },
     );
     let stats = compute_stats(&parsed.chart, 1.0);
-    let muri = analyze_muri(&parsed.chart, &MuriConfig::default());
+    let muri = if enable_alpha {
+        None
+    } else {
+        Some(analyze_muri(&parsed.chart, &MuriConfig::default()))
+    };
 
     println!("曲目: {} - {} [{} Lv.{}]", doc.title, doc.artist, diff.label(), doc.slot(diff).level);
     println!(
@@ -111,7 +116,11 @@ fn cmd_check(args: &[String]) -> ExitCode {
     for d in &parsed.diagnostics {
         println!("  [L{}:C{}] {}", d.span.line, d.span.col, d.message);
     }
-    println!("{}", muri.format_text_report());
+    if let Some(muri) = muri {
+        println!("{}", muri.format_text_report());
+    } else {
+        println!("无理分析: Alpha 模式下已禁用");
+    }
     ExitCode::SUCCESS
 }
 
@@ -132,22 +141,52 @@ fn cmd_export(args: &[String]) -> ExitCode {
     let enable_alpha = args.iter().any(|a| a == "--alpha");
     let mut cfg = VideoExportConfig::default();
 
+    let mut req_aspect: Option<VideoAspectRatio> = None;
+    let mut req_tier: Option<VideoQualityTier> = None;
+    let mut explicit_width: Option<u32> = None;
+    let mut explicit_height: Option<u32> = None;
+
     for w in args.windows(2) {
         match w[0].as_str() {
             "-o" | "--output" => cfg.output_path = PathBuf::from(&w[1]),
+            "--aspect" | "--ratio" => {
+                if let Some(a) = VideoAspectRatio::parse_str(&w[1]) {
+                    req_aspect = Some(a);
+                }
+            }
+            "--res" | "--quality" => {
+                if let Some(t) = VideoQualityTier::parse_str(&w[1]) {
+                    req_tier = Some(t);
+                }
+            }
             "--width" => {
                 if let Ok(v) = w[1].parse() {
-                    cfg.width = v;
+                    explicit_width = Some(v);
                 }
             }
             "--height" => {
                 if let Ok(v) = w[1].parse() {
-                    cfg.height = v;
+                    explicit_height = Some(v);
                 }
             }
             "--fps" => {
                 if let Ok(v) = w[1].parse() {
                     cfg.fps = v;
+                }
+            }
+            "--crf" => {
+                if let Ok(v) = w[1].parse() {
+                    cfg.crf = v;
+                }
+            }
+            "--start" => {
+                if let Ok(v) = w[1].parse() {
+                    cfg.start_sec = v;
+                }
+            }
+            "--end" => {
+                if let Ok(v) = w[1].parse() {
+                    cfg.end_sec = Some(v);
                 }
             }
             "--codec" => {
@@ -170,6 +209,20 @@ fn cmd_export(args: &[String]) -> ExitCode {
         }
     }
 
+    if req_aspect.is_some() || req_tier.is_some() {
+        let aspect = req_aspect.unwrap_or(VideoAspectRatio::Square1x1);
+        let tier = req_tier.unwrap_or(VideoQualityTier::P1080);
+        let (rw, rh) = aspect.resolution_for(tier);
+        cfg.width = rw;
+        cfg.height = rh;
+    }
+    if let Some(w) = explicit_width {
+        cfg.width = w;
+    }
+    if let Some(h) = explicit_height {
+        cfg.height = h;
+    }
+
     let parsed = parse_chart(
         &doc.slot(diff).chart_text,
         ParseOptions {
@@ -190,12 +243,52 @@ fn cmd_export(args: &[String]) -> ExitCode {
         }
         None
     });
+    if let Some(dir) = maidata_path.parent() {
+        if cfg.pv_video_path.is_none() && !args.iter().any(|a| a == "--no-pv") {
+            let pv = dir.join("pv.mp4");
+            if pv.is_file() {
+                cfg.pv_video_path = Some(pv);
+            }
+        }
+        if cfg.bg_image_path.is_none() && !args.iter().any(|a| a == "--no-bg") {
+            for name in ["bg.jpg", "bg.png", "bg.jpeg", "bg.webp"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    cfg.bg_image_path = Some(p);
+                    break;
+                }
+            }
+        }
+    }
 
     let bank = SfxBank::default();
     let cancel = Arc::new(AtomicBool::new(false));
+    let mut player_cfg = PlayerConfig {
+        enable_alpha_effects: enable_alpha,
+        ..Default::default()
+    };
+    if args.iter().any(|a| a == "--no-judge-text") {
+        player_cfg.show_judge_text = false;
+    }
+    if args.iter().any(|a| a == "--no-slide-judge") {
+        player_cfg.show_slide_judge = false;
+    }
+    if args.iter().any(|a| a == "--slide-shrink") {
+        player_cfg.slide_shrink_animation = true;
+    }
+    for w in args.windows(2) {
+        if w[0] == "--center" {
+            player_cfg.center_display = match w[1].to_ascii_lowercase().as_str() {
+                "off" | "none" => CenterDisplayMode::Off,
+                "acc" | "achievement" => CenterDisplayMode::Achievement,
+                "dx" | "dxscore" => CenterDisplayMode::DxScore,
+                _ => CenterDisplayMode::Combo,
+            };
+        }
+    }
     match export_chart_video(
         prepared,
-        PlayerConfig::default(),
+        player_cfg,
         None,
         bgm.as_ref(),
         &bank,

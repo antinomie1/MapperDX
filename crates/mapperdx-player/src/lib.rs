@@ -1,20 +1,33 @@
 //! `mapperdx-player`：通用多功能、多场景、跨平台、极致性能 maimaiDX 谱面播放器。
 //!
-//! 全部盘面与音符均基于真实皮肤 PNG 图集渲染（支持 DX / SD 与任意外部皮肤目录），零代码硬画假音符。
+//! 22 层高精度谱面渲染管线：
+//! - 全部盘面、音符、NoteGuide、街机判定光效与烟花均基于真实 PNG 与 GPU Shader
+//! - 内置 8 重旋转对称街机精确 Slide/Wifi 几何表 + Alpha 扩展轨迹/SlideCode 解析几何
+//! - 完整支持 Alpha 29 滤镜、镜头变换（MOVE/ROTATE/FLIP/ZOOM）、33 区 Voronoi 噪域、借用轨迹载体、自定义贴图与多行字幕
+//! - 内置 XiaolaiMono 三层矢量描边阴影中央 HUD（默认关闭，位于花火与外圈之下）
 
+pub mod alpha_filter;
+pub mod alpha_glass;
+pub mod alpha_noise;
+pub mod alpha_visual;
+pub mod center_hud;
 pub mod config;
 pub mod cpu_renderer;
 pub mod effects;
 pub mod scene;
 pub mod skin;
+pub mod slide_geom;
+pub mod standard_firework;
 pub mod timing;
 pub mod wgpu_renderer;
 
-pub use config::{CenterDisplayMode, JudgeLineStyle, PlayerConfig, SkinPreset};
+pub use alpha_filter::{ActiveCaption, AlphaDisplayState, AlphaFilterFrame, AlphaFilterTimeline};
+pub use alpha_noise::{AlphaNoiseFrame, NoiseVertex};
+pub use alpha_visual::{AlphaScene, AlphaVisual};
+pub use config::{CenterDisplayMode, FireworkStyle, JudgeLineStyle, PlayerConfig, SkinPreset};
 pub use cpu_renderer::CpuChartRenderer;
 pub use scene::{
-    ActiveSubtitle, FrameScene, GameplayState, HudSnapshot, PostEffectState, PreparedChart,
-    SpriteDraw, evaluate_scene,
+    FrameScene, GameplayState, HudSnapshot, PreparedChart, SpriteDraw, SpriteEffect, evaluate_scene,
 };
 pub use skin::{
     BackgroundImage, SkinAtlas, SkinPackInfo, SpriteId, default_skin_root, discover_skin_packs,

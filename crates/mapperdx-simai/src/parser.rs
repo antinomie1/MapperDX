@@ -2,15 +2,16 @@
 //!
 //! 特性：
 //! - 默认仅启用标准 Simai（`ParseOptions::enable_alpha = false`）
-//! - 开启 `enable_alpha = true` 后，完整支持 MajdataViewAlpha 的 `<CMD*ARGS>` 命令、
-//!   噪域 `X...`、D 区外键 `1d..8d`、螺旋滑星 `<<`/`>>`、SlideCode、独立音符流 `@{}`/`@*..*@`、
-//!   块注释 `|* .. *|`、拍号 `@4/4`、皮肤覆盖 `~[img]` 与地雷 `m`
+//! - 开启 `enable_alpha = true` 后，完整支持 Alpha `<CMD*ARGS>` 全量命令、
+//!   目标级 `<FAKE*...>`、噪域 `X...`、D 区外键 `1d..8d`、扩展滑条（Touch Slide、
+//!   `P0..P9`/`Q0..Q9`、`rp`/`rq`、多圈 `<<</>>>`、`SlideCode`）、
+//!   继承装饰 `~[图片]` / `~[距离]` / `~[借用轨迹]`、独立音符流 `@{}`/`@*..*@`、
+//!   块注释 `|* .. *|`、拍号 `@4/4` 与地雷 `m`
 //! - 保留精确字节偏移与 1-based 行列号，供编辑器诊断与时间同步使用
-
-use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::alpha::{apply_fake_flags, parse_alpha_command, starts_alpha_command};
 use crate::geometry::{PadId, wrap_lane};
 use crate::model::*;
 
@@ -76,75 +77,14 @@ impl LineIndex {
     }
 }
 
-/// 解析时的 Alpha 活动状态机。
-#[derive(Debug, Clone)]
-struct AlphaRuntimeState {
-    global_sv: f64,
-    target_sv: HashMap<String, f64>,
-    target_hs: HashMap<String, f64>,
-    spawn_radius: Option<f64>,
-    destroy_radius: Option<f64>,
-    bounce_sec: Option<f64>,
-    fake_global: bool,
-    color_global: Option<[f32; 4]>,
-    target_color: HashMap<String, [f32; 4]>,
-    scale_global: [f32; 2],
-    alpha_global: f32,
-    angle_global: f32,
-}
-
-impl Default for AlphaRuntimeState {
-    fn default() -> Self {
-        Self {
-            global_sv: 1.0,
-            target_sv: HashMap::new(),
-            target_hs: HashMap::new(),
-            spawn_radius: None,
-            destroy_radius: None,
-            bounce_sec: None,
-            fake_global: false,
-            color_global: None,
-            target_color: HashMap::new(),
-            scale_global: [1.0, 1.0],
-            alpha_global: 1.0,
-            angle_global: 0.0,
-        }
-    }
-}
-
-impl AlphaRuntimeState {
-    fn visual_for(&self, target_key: &str) -> AlphaNoteVisual {
-        let sv = self
-            .target_sv
-            .get(target_key)
-            .copied()
-            .unwrap_or(self.global_sv);
-        let color = if target_key == "blockarea" {
-            self.target_color.get("blockarea").copied()
-        } else {
-            self.target_color
-                .get(target_key)
-                .copied()
-                .or(self.color_global)
-        };
-        AlphaNoteVisual {
-            sv,
-            spawn_radius: self.spawn_radius,
-            destroy_radius: self.destroy_radius,
-            bounce_sec: self.bounce_sec,
-            color,
-            scale: self.scale_global,
-            alpha: self.alpha_global,
-            angle_deg: self.angle_global,
-        }
-    }
-
-    fn hs_for(&self, base_hs: f64, target_key: &str) -> f64 {
-        self.target_hs
-            .get(target_key)
-            .copied()
-            .unwrap_or(base_hs)
-    }
+/// `~[...]` 继承后缀提取结果。
+#[derive(Debug, Default)]
+struct InheritanceData {
+    base_token: String,
+    head_image: Option<String>,
+    track_images: Vec<Option<String>>,
+    touch_radius: Option<f64>,
+    borrowed_expr: Option<String>,
 }
 
 /// 入口：解析一段 Simai 谱面正文。
@@ -160,10 +100,19 @@ pub fn parse_chart(source: &str, options: ParseOptions) -> ParseOutput {
             ..Default::default()
         },
         diagnostics: Vec::new(),
-        alpha: AlphaRuntimeState::default(),
+        current_stream: 0,
+        next_stream_id: 1,
     };
 
-    ctx.parse_stream(0, source.len(), options.first_offset_sec, options.default_bpm, 4.0, 1.0, false);
+    ctx.parse_stream(
+        0,
+        source.len(),
+        options.first_offset_sec,
+        options.default_bpm,
+        4.0,
+        1.0,
+        false,
+    );
 
     // 按时间稳定排序并重编音符 ID，保证独立音符流合并后的时间单调性
     ctx.chart.notes.sort_by(|a, b| {
@@ -176,6 +125,11 @@ pub fn parse_chart(source: &str, options: ParseOptions) -> ParseOutput {
         n.id = idx;
     }
 
+    // 按规范化 Alpha 事件流结算全部 `<FAKE*...>` 目标级开关
+    if options.enable_alpha {
+        apply_fake_flags(&mut ctx.chart.notes, &ctx.chart.alpha_events);
+    }
+
     ctx.chart.timing_points.sort_by(|a, b| {
         a.time_sec
             .partial_cmp(&b.time_sec)
@@ -184,9 +138,6 @@ pub fn parse_chart(source: &str, options: ParseOptions) -> ParseOutput {
     });
     for (idx, tp) in ctx.chart.timing_points.iter_mut().enumerate() {
         tp.index = idx;
-    }
-    // 重建 timing_point -> note_indices 映射
-    for tp in &mut ctx.chart.timing_points {
         tp.note_indices.clear();
     }
     for (ni, note) in ctx.chart.notes.iter().enumerate() {
@@ -199,7 +150,6 @@ pub fn parse_chart(source: &str, options: ParseOptions) -> ParseOutput {
         }
     }
 
-    // 计算总时长
     let max_note_end = ctx
         .chart
         .notes
@@ -226,11 +176,19 @@ struct ParserContext<'a> {
     options: ParseOptions,
     chart: Chart,
     diagnostics: Vec<Diagnostic>,
-    alpha: AlphaRuntimeState,
+    current_stream: i32,
+    next_stream_id: i32,
 }
 
 impl<'a> ParserContext<'a> {
-    fn diag(&mut self, severity: DiagnosticSeverity, start: usize, end: usize, time_sec: Option<f64>, msg: impl Into<String>) {
+    fn diag(
+        &mut self,
+        severity: DiagnosticSeverity,
+        start: usize,
+        end: usize,
+        time_sec: Option<f64>,
+        msg: impl Into<String>,
+    ) {
         self.diagnostics.push(Diagnostic {
             severity,
             span: self.line_idx.span(self.src, start, end),
@@ -264,7 +222,6 @@ impl<'a> ParserContext<'a> {
         while i < range_end {
             let b = bytes[i];
 
-            // 跳过空白
             if b.is_ascii_whitespace() {
                 i += 1;
                 continue;
@@ -401,8 +358,8 @@ impl<'a> ParserContext<'a> {
                 }
             }
 
-            // `<HS*rate>` 或 Alpha `<CMD*ARGS>`（首字符为字母，与 `<` / `<<` 滑星操作符区分）
-            if b == b'<' && i + 1 < range_end && bytes[i + 1].is_ascii_alphabetic() {
+            // `<HS*rate>` 或 Alpha `<CMD*ARGS>`（精确区分 TouchSlide 如 `A1<A3` / `1<B2`）
+            if b == b'<' && starts_alpha_command(self.src, i, range_end) {
                 let tok_start = i;
                 if let Some(close) = find_angle_close(self.src, i + 1, range_end) {
                     let inner = self.src[i + 1..close].trim();
@@ -425,11 +382,14 @@ impl<'a> ParserContext<'a> {
             if b == b'@' && !is_substream {
                 let mark_start = i;
                 if i + 1 < range_end && bytes[i + 1] == b'*' {
-                    // 跨行独立音符流 `@* ... *@`
                     let body_start = i + 2;
                     if let Some(end_pos) = find_subslice(bytes, body_start, range_end, b"*@") {
                         if self.options.enable_alpha {
+                            let saved_stream = self.current_stream;
+                            self.current_stream = self.next_stream_id;
+                            self.next_stream_id += 1;
                             self.parse_stream(body_start, end_pos, time, bpm, divisor, hs, true);
+                            self.current_stream = saved_stream;
                         } else {
                             self.diag(
                                 DiagnosticSeverity::Warning,
@@ -452,10 +412,13 @@ impl<'a> ParserContext<'a> {
                         break;
                     }
                 } else if i + 1 < range_end && bytes[i + 1] == b'{' {
-                    // 单行独立音符流 `@{div}...` 至行尾
                     let line_end = find_byte(bytes, i + 1, range_end, b'\n').unwrap_or(range_end);
                     if self.options.enable_alpha {
+                        let saved_stream = self.current_stream;
+                        self.current_stream = self.next_stream_id;
+                        self.next_stream_id += 1;
                         self.parse_stream(i + 1, line_end, time, bpm, divisor, hs, true);
+                        self.current_stream = saved_stream;
                     } else {
                         self.diag(
                             DiagnosticSeverity::Warning,
@@ -468,9 +431,11 @@ impl<'a> ParserContext<'a> {
                     i = line_end;
                     continue;
                 } else {
-                    // `@4/4` 或 `@RRGGBB` / `@NULL` / `@start` / `@end`
                     let mut end = i + 1;
-                    while end < range_end && !bytes[end].is_ascii_whitespace() && bytes[end] != b',' {
+                    while end < range_end
+                        && !bytes[end].is_ascii_whitespace()
+                        && bytes[end] != b','
+                    {
                         end += 1;
                     }
                     let token = &self.src[i + 1..end];
@@ -490,7 +455,6 @@ impl<'a> ParserContext<'a> {
                         i = end;
                         continue;
                     }
-                    // `@RRGGBB`、`@NULL`、`@start`、`@end` 等编辑器标记合法跳过
                     if token.eq_ignore_ascii_case("NULL")
                         || token.eq_ignore_ascii_case("start")
                         || token.eq_ignore_ascii_case("end")
@@ -502,14 +466,14 @@ impl<'a> ParserContext<'a> {
                 }
             }
 
-            // 谱面结束符 `E`（注意区别于 `E1`..`E8` 触控音符）
+            // 谱面结束符 `E`（区分 `E1`..`E8`）
             if b == b'E' && (i + 1 >= range_end || !bytes[i + 1].is_ascii_digit()) {
                 self.flush_slot(&mut slot_tokens, slot_start.take(), time, bpm, divisor, hs);
                 self.chart.duration_sec = self.chart.duration_sec.max(time);
                 break;
             }
 
-            // 逗号 `,`：结算当前时间槽并推进一步
+            // 逗号 `,`
             if b == b',' {
                 let s_start = slot_start.take().unwrap_or(i);
                 self.flush_slot(&mut slot_tokens, Some(s_start), time, bpm, divisor, hs);
@@ -519,7 +483,7 @@ impl<'a> ParserContext<'a> {
                 continue;
             }
 
-            // 读取当前音符单元（直到 `,`、`{`、`(`、`<`、空白、注释等分隔符）
+            // 读取当前音符单元
             let tok_start = i;
             if slot_start.is_none() {
                 slot_start = Some(tok_start);
@@ -535,9 +499,11 @@ impl<'a> ParserContext<'a> {
                     && (c == b','
                         || c == b'('
                         || c == b'{'
-                        || (c == b'<' && i + 1 < range_end && bytes[i + 1].is_ascii_alphabetic())
+                        || (c == b'<' && starts_alpha_command(self.src, i, range_end))
                         || c.is_ascii_whitespace()
-                        || (c == b'|' && i + 1 < range_end && (bytes[i + 1] == b'|' || bytes[i + 1] == b'*')))
+                        || (c == b'|'
+                            && i + 1 < range_end
+                            && (bytes[i + 1] == b'|' || bytes[i + 1] == b'*')))
                 {
                     break;
                 }
@@ -546,12 +512,10 @@ impl<'a> ParserContext<'a> {
             if i > tok_start {
                 slot_tokens.push((tok_start, i));
             } else {
-                // 防止意外字符导致死循环
                 i += 1;
             }
         }
 
-        // 文件末尾未写 `,` 时的残余音符
         if !slot_tokens.is_empty() {
             self.flush_slot(&mut slot_tokens, slot_start, time, bpm, divisor, hs);
         }
@@ -573,22 +537,33 @@ impl<'a> ParserContext<'a> {
         let s_end = tokens.last().map(|t| t.1).unwrap_or(s_start);
 
         let group_idx = self.chart.timing_points.len();
-        let mut group_notes: Vec<Note> = Vec::new();
+        let mut group_notes: Vec<(usize, Note)> = Vec::new();
+        let mut expr_seq = 0usize;
 
-        // 将同一槽位内的 token 拼接并按 `/`（Each）和 `` ` ``（Fake Each）切分
         for &(tok_s, tok_e) in tokens.iter() {
             let chunk = &self.src[tok_s..tok_e];
-            self.parse_slot_chunk(chunk, tok_s, time, bpm, hs, group_idx, &mut group_notes);
+            self.parse_slot_chunk(
+                chunk,
+                tok_s,
+                time,
+                bpm,
+                hs,
+                group_idx,
+                &mut expr_seq,
+                &mut group_notes,
+            );
         }
         tokens.clear();
 
-        // 如果同一槽位包含 >=2 个非噪域、非纯伪双押音符，标记 is_each
-        let countable = group_notes
-            .iter()
-            .filter(|n| n.kind != NoteKind::NoiseZone && !n.is_fake_each)
-            .count();
-        if countable >= 2 {
-            for n in &mut group_notes {
+        // 统计独立非噪域、非伪双押逻辑音符表达式数量，避免 TouchSlide 拆出的头与体互相触发 Each
+        let mut countable_exprs: Vec<usize> = Vec::new();
+        for (seq, n) in &group_notes {
+            if n.kind != NoteKind::NoiseZone && !n.is_fake_each && !countable_exprs.contains(seq) {
+                countable_exprs.push(*seq);
+            }
+        }
+        if countable_exprs.len() >= 2 {
+            for (_, n) in &mut group_notes {
                 if n.kind != NoteKind::NoiseZone && !n.is_fake_each {
                     n.is_each = true;
                 }
@@ -596,7 +571,7 @@ impl<'a> ParserContext<'a> {
         }
 
         let mut note_indices = Vec::with_capacity(group_notes.len());
-        for mut note in group_notes {
+        for (_, mut note) in group_notes {
             note.id = self.chart.notes.len();
             note_indices.push(note.id);
             self.chart.notes.push(note);
@@ -622,9 +597,9 @@ impl<'a> ParserContext<'a> {
         bpm: f64,
         hs: f64,
         group_idx: usize,
-        out: &mut Vec<Note>,
+        expr_seq: &mut usize,
+        out: &mut Vec<(usize, Note)>,
     ) {
-        // 先按 `/` 切分（不破坏 `[...]` 内内容），再按 `` ` `` 切分伪双押
         for (slash_part, slash_off) in split_top_level(chunk, b'/') {
             if slash_part.is_empty() {
                 continue;
@@ -647,6 +622,7 @@ impl<'a> ParserContext<'a> {
                     hs,
                     group_idx,
                     is_fake_each,
+                    expr_seq,
                     out,
                 );
             }
@@ -664,49 +640,83 @@ impl<'a> ParserContext<'a> {
         hs: f64,
         group_idx: usize,
         is_fake_each: bool,
-        out: &mut Vec<Note>,
+        expr_seq: &mut usize,
+        out: &mut Vec<(usize, Note)>,
     ) {
-        // 检查简化双押写法：例如 `15`、`26`（恰好两个 1..=8 数字，无修饰符）
-        if expr.len() == 2
-            && expr.bytes().all(|b| (b'1'..=b'8').contains(&b))
-        {
+        // 标准 Simai 空拍占位符 `0`
+        if expr == "0" {
+            return;
+        }
+
+        // 简化双押写法：例如 `15`、`26`（恰好两个 1..=8 数字，无修饰符）
+        if expr.len() == 2 && expr.bytes().all(|b| (b'1'..=b'8').contains(&b)) {
             let b1 = expr.as_bytes()[0] - b'0';
             let b2 = expr.as_bytes()[1] - b'0';
             if b1 != b2 {
                 for (k, lane) in [b1, b2].into_iter().enumerate() {
                     let s = abs_start + k;
-                    out.push(self.make_tap(lane, s, s + 1, time, hs, group_idx, is_fake_each, false, &expr[k..k + 1]));
+                    *expr_seq += 1;
+                    let seq = *expr_seq;
+                    out.push((
+                        seq,
+                        self.make_tap(
+                            lane,
+                            s,
+                            s + 1,
+                            time,
+                            hs,
+                            group_idx,
+                            is_fake_each,
+                            false,
+                            &expr[k..k + 1],
+                        ),
+                    ));
                 }
                 return;
             }
         }
 
-        // Alpha 独立皮肤覆盖 `~[img.png]`
-        let (core_expr, skin_override) = if let Some(tilde_pos) = expr.find("~[") {
-            if expr.ends_with(']') {
-                let skin = expr[tilde_pos + 2..expr.len() - 1].trim().to_owned();
-                if !self.options.enable_alpha {
-                    self.diag(
-                        DiagnosticSeverity::Warning,
-                        abs_start + tilde_pos,
-                        abs_end,
-                        Some(time),
-                        "检测到 Alpha 皮肤覆盖语法 ~[...]，当前未开启 Alpha 语法",
-                    );
-                }
-                (&expr[..tilde_pos], Some(skin))
-            } else {
-                (expr, None)
+        // 提取所有 Alpha `~[...]` 继承后缀（图片 / Touch 距离 / 借用轨迹）
+        let inherit = if expr.contains("~[") {
+            if !self.options.enable_alpha {
+                self.diag(
+                    DiagnosticSeverity::Warning,
+                    abs_start,
+                    abs_end,
+                    Some(time),
+                    "检测到 Alpha 继承装饰语法 ~[...]，当前未开启 Alpha 语法",
+                );
+            }
+            match self.extract_inheritance(expr, abs_start, abs_end, time) {
+                Some(data) => data,
+                None => return,
             }
         } else {
-            (expr, None)
+            InheritanceData {
+                base_token: expr.to_owned(),
+                ..Default::default()
+            }
         };
 
+        let core_expr = inherit.base_token.as_str();
         if core_expr.is_empty() {
             return;
         }
 
+        // 若存在借用轨迹 `~[slide]`，先解析该轨迹
+        let borrowed_track = if let Some(b_expr) = &inherit.borrowed_expr {
+            if !self.options.enable_alpha {
+                None
+            } else {
+                self.parse_borrowed_track(b_expr, bpm, abs_start, abs_end, time)
+            }
+        } else {
+            None
+        };
+
         let first = core_expr.as_bytes()[0];
+        *expr_seq += 1;
+        let seq = *expr_seq;
 
         // 1. Alpha 噪域 `X`（例如 `XD1[8:1]`、`XC[4:1]`、`XA1`）
         if first == b'X' || first == b'x' {
@@ -720,16 +730,19 @@ impl<'a> ParserContext<'a> {
                 );
                 return;
             }
-            if let Some(note) = self.parse_noise_zone(core_expr, abs_start, abs_end, time, bpm, hs, group_idx) {
-                out.push(note);
+            if let Some(note) =
+                self.parse_noise_zone(core_expr, abs_start, abs_end, time, bpm, hs, group_idx)
+            {
+                out.push((seq, note));
             }
             return;
         }
 
         // 2. Touch / TouchHold / Alpha TouchSlide (`A1..A8, B1..B8, C/C1/C2, D1..D8, E1..E8`)
         if matches!(first.to_ascii_uppercase(), b'A' | b'B' | b'C' | b'D' | b'E') {
-            if let Some(note) = self.parse_touch_or_touch_slide(
+            self.parse_touch_or_touch_slide(
                 core_expr,
+                expr,
                 abs_start,
                 abs_end,
                 time,
@@ -737,17 +750,19 @@ impl<'a> ParserContext<'a> {
                 hs,
                 group_idx,
                 is_fake_each,
-                skin_override,
-            ) {
-                out.push(note);
-            }
+                &inherit,
+                borrowed_track,
+                seq,
+                out,
+            );
             return;
         }
 
-        // 3. 标准外圈音符 1..=8（Tap / Hold / Slide / Alpha D-lane `1d..8d`）
+        // 3. 外圈音符 1..=8（Tap / Hold / Slide / Alpha D-lane `1d..8d`）
         if (b'1'..=b'8').contains(&first) {
-            if let Some(note) = self.parse_ring_note(
+            self.parse_ring_note(
                 core_expr,
+                expr,
                 abs_start,
                 abs_end,
                 time,
@@ -755,10 +770,11 @@ impl<'a> ParserContext<'a> {
                 hs,
                 group_idx,
                 is_fake_each,
-                skin_override,
-            ) {
-                out.push(note);
-            }
+                &inherit,
+                borrowed_track,
+                seq,
+                out,
+            );
             return;
         }
 
@@ -769,6 +785,205 @@ impl<'a> ParserContext<'a> {
             Some(time),
             format!("无法识别的音符表达式: '{core_expr}'"),
         );
+    }
+
+    fn extract_inheritance(
+        &mut self,
+        expr: &str,
+        abs_start: usize,
+        abs_end: usize,
+        time: f64,
+    ) -> Option<InheritanceData> {
+        let bytes = expr.as_bytes();
+        let mut base = String::with_capacity(expr.len());
+        let mut suffixes: Vec<(usize, String)> = Vec::new();
+        let mut i = 0usize;
+        let mut start = 0usize;
+
+        while i < bytes.len() {
+            if bytes[i] == b'~' {
+                base.push_str(&expr[start..i]);
+                if i + 1 >= bytes.len() || bytes[i + 1] != b'[' || base.is_empty() {
+                    self.diag(
+                        DiagnosticSeverity::Error,
+                        abs_start + i,
+                        abs_end,
+                        Some(time),
+                        format!("无效的继承修饰语法: '{expr}'"),
+                    );
+                    return None;
+                }
+                let mut depth = 1usize;
+                let mut end = i + 2;
+                while end < bytes.len() {
+                    if bytes[end] == b'[' {
+                        depth += 1;
+                    } else if bytes[end] == b']' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    end += 1;
+                }
+                if depth != 0 || end == i + 2 {
+                    self.diag(
+                        DiagnosticSeverity::Error,
+                        abs_start + i,
+                        abs_end,
+                        Some(time),
+                        format!("未闭合的继承修饰语法 ~[...]: '{expr}'"),
+                    );
+                    return None;
+                }
+                suffixes.push((base.len(), expr[i + 2..end].trim().to_owned()));
+                i = end + 1;
+                start = i;
+                continue;
+            }
+            i += 1;
+        }
+        base.push_str(&expr[start..]);
+
+        let mut data = InheritanceData {
+            base_token: base,
+            ..Default::default()
+        };
+
+        for (base_offset, body) in suffixes {
+            if body.contains('[') {
+                // 借用轨迹 ~[1-5[4:1]]
+                if contains_slide_operator(&data.base_token, true)
+                    || data.borrowed_expr.is_some()
+                    || data.touch_radius.is_some()
+                {
+                    self.diag(
+                        DiagnosticSeverity::Error,
+                        abs_start,
+                        abs_end,
+                        Some(time),
+                        format!("同一音符只能借用一条轨迹且不可作用于滑条: '{expr}'"),
+                    );
+                    return None;
+                }
+                if body.contains('w') || body.contains('W') {
+                    self.diag(
+                        DiagnosticSeverity::Error,
+                        abs_start,
+                        abs_end,
+                        Some(time),
+                        format!("Wi-Fi 有三条轨迹，不能借用: '~[{body}]'"),
+                    );
+                    return None;
+                }
+                data.borrowed_expr = Some(body);
+                continue;
+            }
+
+            if let Ok(radius) = body.parse::<f64>() {
+                if !radius.is_finite() || !(0.0..=10.0).contains(&radius) {
+                    self.diag(
+                        DiagnosticSeverity::Error,
+                        abs_start,
+                        abs_end,
+                        Some(time),
+                        format!("Touch 自定义距离应在 0..=10 之间: '~[{body}]'"),
+                    );
+                    return None;
+                }
+                let first_c = data
+                    .base_token
+                    .as_bytes()
+                    .first()
+                    .map(|b| b.to_ascii_uppercase());
+                if data.touch_radius.is_some()
+                    || !matches!(first_c, Some(b'A' | b'B' | b'D' | b'E'))
+                    || data.base_token.contains('h')
+                    || data.base_token.contains('H')
+                    || contains_slide_operator(&data.base_token, true)
+                    || data.borrowed_expr.is_some()
+                {
+                    self.diag(
+                        DiagnosticSeverity::Error,
+                        abs_start,
+                        abs_end,
+                        Some(time),
+                        format!("距离覆写仅支持 A/B/D/E 普通 Touch: '{expr}'"),
+                    );
+                    return None;
+                }
+                data.touch_radius = Some(radius);
+                continue;
+            }
+
+            // 图片覆盖 ~[xxx.png]
+            let Some(clean_path) = validate_relative_image_path(&body) else {
+                self.diag(
+                    DiagnosticSeverity::Error,
+                    abs_start,
+                    abs_end,
+                    Some(time),
+                    format!("图片覆写应为相对 PNG/JPG/JPEG 路径且不含 '..': '~[{body}]'"),
+                );
+                return None;
+            };
+            let preceding = &data.base_token[..base_offset.min(data.base_token.len())];
+            if contains_slide_operator(preceding, true) {
+                let branch = preceding.bytes().filter(|&b| b == b'*').count();
+                if branch >= data.track_images.len() {
+                    data.track_images.resize(branch + 1, None);
+                }
+                data.track_images[branch] = Some(clean_path);
+            } else {
+                data.head_image = Some(clean_path);
+            }
+        }
+
+        Some(data)
+    }
+
+    fn parse_borrowed_track(
+        &mut self,
+        body: &str,
+        bpm: f64,
+        abs_start: usize,
+        abs_end: usize,
+        time: f64,
+    ) -> Option<SlideTrack> {
+        let Some((start_ep, after_start)) = parse_slide_endpoint(body, true) else {
+            self.diag(
+                DiagnosticSeverity::Error,
+                abs_start,
+                abs_end,
+                Some(time),
+                format!("借用轨迹缺少有效起点: '~[{body}]'"),
+            );
+            return None;
+        };
+        let mut idx = 0usize;
+        let bytes = after_start.as_bytes();
+        while idx < bytes.len() && !is_slide_op_start(&after_start[idx..], true) {
+            if matches!(bytes[idx], b'b' | b'B' | b'x' | b'X' | b'm' | b'M' | b'?' | b'!' | b'$') {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        let branch = &after_start[idx..];
+        let mut track = self.parse_single_slide_branch(
+            start_ep,
+            branch,
+            bpm,
+            abs_start,
+            abs_end,
+            time,
+            None,
+        )?;
+        // 借用轨迹不含头部等待，立即出发，并且始终为假轨
+        track.wait_sec = 0.0;
+        track.duration_sec = track.duration_sec.max(0.01);
+        track.is_fake = true;
+        Some(track)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -804,10 +1019,12 @@ impl<'a> ParserContext<'a> {
             is_slide_sudden: false,
             is_d_lane,
             is_mine: false,
-            is_fake: self.alpha.fake_global,
+            is_fake: false,
             skin_override: None,
-            hs: self.alpha.hs_for(hs, "tap"),
-            alpha_visual: self.alpha.visual_for("tap"),
+            touch_radius: None,
+            borrowed_track: None,
+            hs,
+            stream: self.current_stream,
             span: self.line_idx.span(self.src, start, end),
             raw: raw.to_owned(),
         }
@@ -831,7 +1048,6 @@ impl<'a> ParserContext<'a> {
         {
             parse_hold_duration(&after_pad[lb + 1..lb + 1 + rb], bpm).unwrap_or(0.0)
         } else {
-            // 短噪域按 1 个 60fps 帧处理
             1.0 / 60.0
         };
         Some(Note {
@@ -856,8 +1072,10 @@ impl<'a> ParserContext<'a> {
             is_mine: false,
             is_fake: false,
             skin_override: None,
-            hs: self.alpha.hs_for(hs, "blockarea"),
-            alpha_visual: self.alpha.visual_for("blockarea"),
+            touch_radius: None,
+            borrowed_track: None,
+            hs,
+            stream: self.current_stream,
             span: self.line_idx.span(self.src, abs_start, abs_end),
             raw: expr.to_owned(),
         })
@@ -866,7 +1084,8 @@ impl<'a> ParserContext<'a> {
     #[allow(clippy::too_many_arguments)]
     fn parse_touch_or_touch_slide(
         &mut self,
-        expr: &str,
+        core_expr: &str,
+        full_expr: &str,
         abs_start: usize,
         abs_end: usize,
         time: f64,
@@ -874,27 +1093,30 @@ impl<'a> ParserContext<'a> {
         hs: f64,
         group_idx: usize,
         is_fake_each: bool,
-        skin_override: Option<String>,
-    ) -> Option<Note> {
-        let Some((pad, rest)) = parse_pad_prefix(expr) else {
+        inherit: &InheritanceData,
+        borrowed_track: Option<SlideTrack>,
+        seq: usize,
+        out: &mut Vec<(usize, Note)>,
+    ) {
+        let Some((pad, rest)) = parse_pad_prefix(core_expr) else {
             self.diag(
                 DiagnosticSeverity::Error,
                 abs_start,
                 abs_end,
                 Some(time),
-                format!("无效的 Touch 触控区: '{expr}'"),
+                format!("无效的 Touch 触控区: '{core_expr}'"),
             );
-            return None;
+            return;
         };
 
-        // 检查 Alpha TouchSlide（如 `A1-B4[8:1]` 或 SlideCode `A1A3KB4[8:1]`）
-        if self.options.enable_alpha && contains_slide_operator(rest) {
-            return self.parse_slide_after_head(
+        // 检查 Alpha TouchSlide（如 `A1-B4[8:1]`、`A1<<<A5[4:1]`、`A1A3KB4[8:1]`）
+        if self.options.enable_alpha && contains_slide_operator(rest, true) {
+            self.parse_slide_after_head(
                 SlideEndpoint::Touch(pad),
                 pad.index,
                 false,
                 rest,
-                expr,
+                full_expr,
                 abs_start,
                 abs_end,
                 time,
@@ -902,8 +1124,11 @@ impl<'a> ParserContext<'a> {
                 hs,
                 group_idx,
                 is_fake_each,
-                skin_override,
+                inherit,
+                seq,
+                out,
             );
+            return;
         }
 
         let mut is_hanabi = false;
@@ -981,41 +1206,47 @@ impl<'a> ParserContext<'a> {
         } else {
             NoteKind::Touch
         };
-        let target_key = if is_hold { "touchhold" } else { "touch" };
+        let is_carrier = borrowed_track.is_some();
 
-        Some(Note {
-            id: 0,
-            kind,
-            time_sec: time,
-            group_index: group_idx,
-            lane: pad.index,
-            touch_pad: Some(pad),
-            hold_sec,
-            slides: Vec::new(),
-            is_break,
-            is_ex,
-            is_hanabi,
-            is_each: false,
-            is_fake_each,
-            is_force_star: false,
-            is_fake_rotate: false,
-            is_slide_no_head: false,
-            is_slide_sudden: false,
-            is_d_lane: false,
-            is_mine,
-            is_fake: self.alpha.fake_global,
-            skin_override,
-            hs: self.alpha.hs_for(hs, target_key),
-            alpha_visual: self.alpha.visual_for(target_key),
-            span: self.line_idx.span(self.src, abs_start, abs_end),
-            raw: expr.to_owned(),
-        })
+        out.push((
+            seq,
+            Note {
+                id: 0,
+                kind,
+                time_sec: time,
+                group_index: group_idx,
+                lane: pad.index,
+                touch_pad: Some(pad),
+                hold_sec,
+                slides: Vec::new(),
+                is_break,
+                is_ex,
+                is_hanabi,
+                is_each: false,
+                is_fake_each,
+                is_force_star: false,
+                is_fake_rotate: false,
+                is_slide_no_head: false,
+                is_slide_sudden: false,
+                is_d_lane: false,
+                is_mine,
+                is_fake: is_carrier,
+                skin_override: inherit.head_image.clone(),
+                touch_radius: inherit.touch_radius,
+                borrowed_track,
+                hs,
+                stream: self.current_stream,
+                span: self.line_idx.span(self.src, abs_start, abs_end),
+                raw: full_expr.to_owned(),
+            },
+        ));
     }
 
     #[allow(clippy::too_many_arguments)]
     fn parse_ring_note(
         &mut self,
-        expr: &str,
+        core_expr: &str,
+        full_expr: &str,
         abs_start: usize,
         abs_end: usize,
         time: f64,
@@ -1023,10 +1254,13 @@ impl<'a> ParserContext<'a> {
         hs: f64,
         group_idx: usize,
         is_fake_each: bool,
-        skin_override: Option<String>,
-    ) -> Option<Note> {
-        let lane = expr.as_bytes()[0] - b'0';
-        let mut rest = &expr[1..];
+        inherit: &InheritanceData,
+        borrowed_track: Option<SlideTrack>,
+        seq: usize,
+        out: &mut Vec<(usize, Note)>,
+    ) {
+        let lane = core_expr.as_bytes()[0] - b'0';
+        let mut rest = &core_expr[1..];
         let mut is_d_lane = false;
 
         // Alpha D 区键 `1d..8d`
@@ -1040,24 +1274,24 @@ impl<'a> ParserContext<'a> {
                     abs_start,
                     abs_end,
                     Some(time),
-                    format!("检测到 Alpha D 区键位 '{expr}'，请在设置中开启 Alpha 语法"),
+                    format!("检测到 Alpha D 区键位 '{core_expr}'，请在设置中开启 Alpha 语法"),
                 );
             }
         }
 
         // 检查是否包含 Slide 操作符
-        if contains_slide_operator(rest) {
+        if contains_slide_operator(rest, self.options.enable_alpha) {
             let start_ep = if is_d_lane {
                 SlideEndpoint::DButton(lane)
             } else {
                 SlideEndpoint::Button(lane)
             };
-            return self.parse_slide_after_head(
+            self.parse_slide_after_head(
                 start_ep,
                 lane,
                 is_d_lane,
                 rest,
-                expr,
+                full_expr,
                 abs_start,
                 abs_end,
                 time,
@@ -1065,8 +1299,11 @@ impl<'a> ParserContext<'a> {
                 hs,
                 group_idx,
                 is_fake_each,
-                skin_override,
+                inherit,
+                seq,
+                out,
             );
+            return;
         }
 
         // 解析 Tap / Hold
@@ -1110,7 +1347,6 @@ impl<'a> ParserContext<'a> {
                     }
                 }
                 b'@' => {
-                    // 星星强制非旋转等扩展修饰
                     is_force_star = true;
                     rem = &rem[1..];
                 }
@@ -1150,7 +1386,7 @@ impl<'a> ParserContext<'a> {
                         abs_start,
                         abs_end,
                         Some(time),
-                        format!("音符 '{expr}' 包含未识别后缀 '{rem}'"),
+                        format!("音符 '{core_expr}' 包含未识别后缀 '{rem}'"),
                     );
                     break;
                 }
@@ -1162,45 +1398,40 @@ impl<'a> ParserContext<'a> {
         } else {
             NoteKind::Tap
         };
-        let target_key = if is_mine {
-            "mine"
-        } else if is_break {
-            "break"
-        } else if is_hold {
-            "hold"
-        } else if is_force_star {
-            "star"
-        } else {
-            "tap"
-        };
+        let is_carrier = borrowed_track.is_some();
 
-        Some(Note {
-            id: 0,
-            kind,
-            time_sec: time,
-            group_index: group_idx,
-            lane,
-            touch_pad: None,
-            hold_sec,
-            slides: Vec::new(),
-            is_break,
-            is_ex,
-            is_hanabi,
-            is_each: false,
-            is_fake_each,
-            is_force_star,
-            is_fake_rotate,
-            is_slide_no_head: false,
-            is_slide_sudden: false,
-            is_d_lane,
-            is_mine,
-            is_fake: self.alpha.fake_global,
-            skin_override,
-            hs: self.alpha.hs_for(hs, target_key),
-            alpha_visual: self.alpha.visual_for(target_key),
-            span: self.line_idx.span(self.src, abs_start, abs_end),
-            raw: expr.to_owned(),
-        })
+        out.push((
+            seq,
+            Note {
+                id: 0,
+                kind,
+                time_sec: time,
+                group_index: group_idx,
+                lane,
+                touch_pad: None,
+                hold_sec,
+                slides: Vec::new(),
+                is_break,
+                is_ex,
+                is_hanabi,
+                is_each: false,
+                is_fake_each,
+                is_force_star,
+                is_fake_rotate,
+                is_slide_no_head: false,
+                is_slide_sudden: false,
+                is_d_lane,
+                is_mine,
+                is_fake: is_carrier,
+                skin_override: inherit.head_image.clone(),
+                touch_radius: None,
+                borrowed_track,
+                hs,
+                stream: self.current_stream,
+                span: self.line_idx.span(self.src, abs_start, abs_end),
+                raw: full_expr.to_owned(),
+            },
+        ));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1218,17 +1449,19 @@ impl<'a> ParserContext<'a> {
         hs: f64,
         group_idx: usize,
         is_fake_each: bool,
-        skin_override: Option<String>,
-    ) -> Option<Note> {
+        inherit: &InheritanceData,
+        seq: usize,
+        out: &mut Vec<(usize, Note)>,
+    ) {
         let mut is_break = false;
         let mut is_ex = false;
         let mut is_mine = false;
+        let mut is_hanabi = false;
         let mut is_slide_no_head = false;
         let mut is_slide_sudden = false;
         let mut is_force_star = true;
         let mut is_fake_rotate = false;
 
-        // 读取星星头修饰符，直到遇到第一个 Slide 形状符号
         let mut idx = 0;
         let bytes = rest.as_bytes();
         while idx < bytes.len() && !is_slide_op_start(&rest[idx..], self.options.enable_alpha) {
@@ -1236,6 +1469,7 @@ impl<'a> ParserContext<'a> {
                 b'b' | b'B' => is_break = true,
                 b'x' | b'X' => is_ex = true,
                 b'm' | b'M' => is_mine = true,
+                b'f' | b'F' => is_hanabi = true,
                 b'?' => is_slide_no_head = true,
                 b'!' => {
                     is_slide_no_head = true;
@@ -1255,13 +1489,20 @@ impl<'a> ParserContext<'a> {
 
         let slides_part = &rest[idx..];
         let mut tracks = Vec::new();
-        for (branch, _) in split_top_level(slides_part, b'*') {
+        for (branch_idx, (branch, _)) in split_top_level(slides_part, b'*').into_iter().enumerate() {
             if branch.is_empty() {
                 continue;
             }
-            if let Some(track) =
-                self.parse_single_slide_branch(start_ep, branch, bpm, abs_start, abs_end, time)
-            {
+            let img_override = inherit.track_images.get(branch_idx).cloned().flatten();
+            if let Some(track) = self.parse_single_slide_branch(
+                start_ep,
+                branch,
+                bpm,
+                abs_start,
+                abs_end,
+                time,
+                img_override,
+            ) {
                 tracks.push(track);
             }
         }
@@ -1274,49 +1515,87 @@ impl<'a> ParserContext<'a> {
                 Some(time),
                 format!("无法解析 Slide 轨迹: '{full_expr}'"),
             );
-            return None;
+            return;
         }
 
-        let target_key = if is_mine {
-            "mine"
-        } else if is_break {
-            "break"
-        } else {
-            "slide"
-        };
+        // Touch 起点的非无头 Slide：生成真实的 Touch 头部音符，滑条本身设为无头以避免绘制外圈星星
+        let mut slide_no_head = is_slide_no_head;
+        if let SlideEndpoint::Touch(pad) = start_ep
+            && !is_slide_no_head
+        {
+            out.push((
+                seq,
+                Note {
+                    id: 0,
+                    kind: NoteKind::Touch,
+                    time_sec: time,
+                    group_index: group_idx,
+                    lane: pad.index,
+                    touch_pad: Some(pad),
+                    hold_sec: 0.0,
+                    slides: Vec::new(),
+                    is_break,
+                    is_ex,
+                    is_hanabi,
+                    is_each: false,
+                    is_fake_each,
+                    is_force_star: false,
+                    is_fake_rotate: false,
+                    is_slide_no_head: false,
+                    is_slide_sudden: false,
+                    is_d_lane: false,
+                    is_mine,
+                    is_fake: false,
+                    skin_override: inherit.head_image.clone(),
+                    touch_radius: None,
+                    borrowed_track: None,
+                    hs,
+                    stream: self.current_stream,
+                    span: self.line_idx.span(self.src, abs_start, abs_end),
+                    raw: full_expr.to_owned(),
+                },
+            ));
+            slide_no_head = true;
+        }
 
-        Some(Note {
-            id: 0,
-            kind: NoteKind::Slide,
-            time_sec: time,
-            group_index: group_idx,
-            lane,
-            touch_pad: match start_ep {
-                SlideEndpoint::Touch(p) => Some(p),
-                _ => None,
+        out.push((
+            seq,
+            Note {
+                id: 0,
+                kind: NoteKind::Slide,
+                time_sec: time,
+                group_index: group_idx,
+                lane,
+                touch_pad: match start_ep {
+                    SlideEndpoint::Touch(p) => Some(p),
+                    _ => None,
+                },
+                hold_sec: 0.0,
+                slides: tracks,
+                is_break,
+                is_ex,
+                is_hanabi,
+                is_each: false,
+                is_fake_each,
+                is_force_star,
+                is_fake_rotate,
+                is_slide_no_head: slide_no_head,
+                is_slide_sudden,
+                is_d_lane,
+                is_mine,
+                is_fake: false,
+                skin_override: inherit.head_image.clone(),
+                touch_radius: None,
+                borrowed_track: None,
+                hs,
+                stream: self.current_stream,
+                span: self.line_idx.span(self.src, abs_start, abs_end),
+                raw: full_expr.to_owned(),
             },
-            hold_sec: 0.0,
-            slides: tracks,
-            is_break,
-            is_ex,
-            is_hanabi: false,
-            is_each: false,
-            is_fake_each,
-            is_force_star,
-            is_fake_rotate,
-            is_slide_no_head,
-            is_slide_sudden,
-            is_d_lane,
-            is_mine,
-            is_fake: self.alpha.fake_global,
-            skin_override,
-            hs: self.alpha.hs_for(hs, target_key),
-            alpha_visual: self.alpha.visual_for(target_key),
-            span: self.line_idx.span(self.src, abs_start, abs_end),
-            raw: full_expr.to_owned(),
-        })
+        ));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_single_slide_branch(
         &mut self,
         start_ep: SlideEndpoint,
@@ -1325,51 +1604,84 @@ impl<'a> ParserContext<'a> {
         abs_start: usize,
         abs_end: usize,
         time: f64,
+        image_override: Option<String>,
     ) -> Option<SlideTrack> {
-        // 先剥离尾部 `[...]` 时长与尾部修饰符（如 `b`/`x`/`m`）
-        let (path_str, wait_sec, duration_sec, is_break, is_ex, is_mine) =
-            self.split_slide_path_and_timing(branch, bpm, abs_start, abs_end, time);
+        let alpha = self.options.enable_alpha;
+        let default_wait = 60.0 / bpm.max(1.0);
+        let mut wait_sec = default_wait;
+        let mut total_dur = 0.0;
+        let mut found_timing = false;
+        let mut is_break = false;
+        let mut is_ex = false;
+        let mut is_mine = false;
 
-        // Alpha SlideCode 检测：包含 `K` 终点且大写字母路径指令
-        if self.options.enable_alpha
-            && path_str.contains('K')
-            && matches!(path_str.as_bytes().first(), Some(b'A' | b'B' | b'C' | b'P' | b'Q'))
-            && let Some(k_pos) = path_str.rfind('K')
-        {
-            let end_token = &path_str[k_pos + 1..];
-            if let Some((end_ep, _)) = parse_slide_endpoint(end_token, true) {
-                return Some(SlideTrack {
-                    segments: vec![SlideSegment {
-                        shape: SlideShape::SlideCode {
-                            code: path_str[..=k_pos].to_owned(),
-                        },
-                        start: start_ep,
-                        end: end_ep,
-                    }],
-                    wait_sec,
-                    duration_sec,
-                    is_break,
-                    is_ex,
-                    is_mine,
-                    raw: branch.to_owned(),
-                });
-            }
-        }
-
-        // 标准单段/链式 Slide 解析
         let mut segments = Vec::new();
         let mut cur_ep = start_ep;
-        let mut rem = path_str;
+        let mut rem = branch;
 
         while !rem.is_empty() {
-            let (shape, after_op) = if let Some(r) = rem.strip_prefix("pp") {
+            // 消费末尾可能附带的轨迹修饰符
+            if rem
+                .bytes()
+                .all(|b| matches!(b, b'b' | b'B' | b'x' | b'X' | b'm' | b'M'))
+            {
+                for b in rem.bytes() {
+                    match b {
+                        b'b' | b'B' => is_break = true,
+                        b'x' | b'X' => is_ex = true,
+                        b'm' | b'M' => is_mine = true,
+                        _ => {}
+                    }
+                }
+                break;
+            }
+
+            // 1. 优先识别 Alpha SlideCode 段落：`[ABCPQ0-9]+K`
+            let (shape, after_op) = if alpha
+                && let Some((code_str, rest_after_k)) = try_take_slidecode_prefix(rem)
+            {
+                (
+                    SlideShape::SlideCode {
+                        code: code_str.to_owned(),
+                    },
+                    rest_after_k,
+                )
+            } else if let Some(r) = rem.strip_prefix("pp") {
                 (SlideShape::BigLoopP, r)
             } else if let Some(r) = rem.strip_prefix("qq") {
                 (SlideShape::BigLoopQ, r)
-            } else if self.options.enable_alpha && rem.starts_with("<<") {
-                (SlideShape::SpiralLeft, &rem[2..])
-            } else if self.options.enable_alpha && rem.starts_with(">>") {
-                (SlideShape::SpiralRight, &rem[2..])
+            } else if alpha && let Some(r) = rem.strip_prefix("rp") {
+                (SlideShape::RevLoopP, r)
+            } else if alpha && let Some(r) = rem.strip_prefix("rq") {
+                (SlideShape::RevLoopQ, r)
+            } else if alpha && rem.starts_with("<<") {
+                let loops = rem.bytes().take_while(|&b| b == b'<').count();
+                (
+                    SlideShape::SpiralLeft {
+                        loops: loops.min(u8::MAX as usize) as u8,
+                    },
+                    &rem[loops..],
+                )
+            } else if alpha && rem.starts_with(">>") {
+                let loops = rem.bytes().take_while(|&b| b == b'>').count();
+                (
+                    SlideShape::SpiralRight {
+                        loops: loops.min(u8::MAX as usize) as u8,
+                    },
+                    &rem[loops..],
+                )
+            } else if alpha
+                && rem.len() >= 2
+                && matches!(rem.as_bytes()[0], b'P' | b'Q')
+                && rem.as_bytes()[1].is_ascii_digit()
+            {
+                let orbit = rem.as_bytes()[1] - b'0';
+                let shape = if rem.as_bytes()[0] == b'P' {
+                    SlideShape::OrbitP { orbit }
+                } else {
+                    SlideShape::OrbitQ { orbit }
+                };
+                (shape, &rem[2..])
             } else if let Some(r) = rem.strip_prefix('-') {
                 (SlideShape::Straight, r)
             } else if let Some(r) = rem.strip_prefix('^') {
@@ -1391,26 +1703,19 @@ impl<'a> ParserContext<'a> {
             } else if let Some(r) = rem.strip_prefix('w') {
                 (SlideShape::Wifi, r)
             } else if let Some(r) = rem.strip_prefix('V') {
-                // `V` 后紧跟拐点键位 1..=8
-                let mid = r.as_bytes().first().copied().unwrap_or(0);
-                if (b'1'..=b'8').contains(&mid) {
-                    (SlideShape::GrandV { mid_lane: mid - b'0' }, &r[1..])
+                if let Some((mid_ep, after_mid)) = parse_slide_endpoint(r, alpha) {
+                    (SlideShape::GrandV { mid: mid_ep }, after_mid)
                 } else {
                     self.diag(
                         DiagnosticSeverity::Error,
                         abs_start,
                         abs_end,
                         Some(time),
-                        format!("GrandV 滑星缺少拐点键位: '{branch}'"),
+                        format!("GrandV 滑星缺少拐点位置: '{branch}'"),
                     );
                     break;
                 }
             } else {
-                // 跳过尾部残余修饰符（如紧贴的 `b`/`x`）
-                if matches!(rem.as_bytes()[0], b'b' | b'x' | b'm') {
-                    rem = &rem[1..];
-                    continue;
-                }
                 self.diag(
                     DiagnosticSeverity::Error,
                     abs_start,
@@ -1421,8 +1726,7 @@ impl<'a> ParserContext<'a> {
                 break;
             };
 
-            let Some((end_ep, after_end)) = parse_slide_endpoint(after_op, self.options.enable_alpha)
-            else {
+            let Some((end_ep, mut after_end)) = parse_slide_endpoint(after_op, alpha) else {
                 self.diag(
                     DiagnosticSeverity::Error,
                     abs_start,
@@ -1433,73 +1737,37 @@ impl<'a> ParserContext<'a> {
                 break;
             };
 
-            // 链式 Slide 中，单段后可能各自跟一个 `[...]`，暂跳过中间括号
-            let after_mid_bracket = if after_end.starts_with('[') {
-                if let Some(rb) = after_end.find(']') {
-                    &after_end[rb + 1..]
-                } else {
-                    after_end
+            // 修饰符可写在 `[timing]` 前或后
+            while let Some(&b) = after_end.as_bytes().first() {
+                match b {
+                    b'b' | b'B' => {
+                        is_break = true;
+                        after_end = &after_end[1..];
+                    }
+                    b'x' | b'X' => {
+                        is_ex = true;
+                        after_end = &after_end[1..];
+                    }
+                    b'm' | b'M' => {
+                        is_mine = true;
+                        after_end = &after_end[1..];
+                    }
+                    _ => break,
                 }
-            } else {
-                after_end
-            };
+            }
 
-            segments.push(SlideSegment {
-                shape,
-                start: cur_ep,
-                end: end_ep,
-            });
-            cur_ep = end_ep;
-            rem = after_mid_bracket;
-        }
-
-        if segments.is_empty() {
-            return None;
-        }
-
-        Some(SlideTrack {
-            segments,
-            wait_sec,
-            duration_sec,
-            is_break,
-            is_ex,
-            is_mine,
-            raw: branch.to_owned(),
-        })
-    }
-
-    fn split_slide_path_and_timing<'s>(
-        &mut self,
-        branch: &'s str,
-        bpm: f64,
-        abs_start: usize,
-        abs_end: usize,
-        time: f64,
-    ) -> (&'s str, f64, f64, bool, bool, bool) {
-        let mut is_break = false;
-        let mut is_ex = false;
-        let mut is_mine = false;
-        let default_wait = 60.0 / bpm.max(1.0);
-        let mut wait_sec = default_wait;
-        let mut total_dur = 0.0;
-        let mut found_timing = false;
-
-        // 收集所有 `[...]` 段落求和（支持链式 Slide 分段时长，如 `1-4[8:1]-7[8:1]`）
-        let mut first_bracket: Option<usize> = None;
-        let mut scan = 0usize;
-        let bytes = branch.as_bytes();
-        while scan < bytes.len() {
-            if bytes[scan] == b'['
-                && let Some(rel_rb) = branch[scan + 1..].find(']')
+            let mut seg_dur = None;
+            if after_end.starts_with('[')
+                && let Some(rb) = after_end.find(']')
             {
-                let rb = scan + 1 + rel_rb;
-                let inner = &branch[scan + 1..rb];
+                let inner = &after_end[1..rb];
                 if let Some((w, d)) = parse_slide_duration(inner, bpm) {
                     if !found_timing {
                         wait_sec = w;
                         found_timing = true;
                     }
                     total_dur += d;
+                    seg_dur = Some(d);
                 } else {
                     self.diag(
                         DiagnosticSeverity::Error,
@@ -1509,66 +1777,62 @@ impl<'a> ParserContext<'a> {
                         format!("无效的 Slide 时长表达式: '[{inner}]'"),
                     );
                 }
-                if first_bracket.is_none() {
-                    first_bracket = Some(scan);
-                }
-                scan = rb + 1;
-                // 检查紧跟在 `]` 后的 `b`/`x`/`m`
-                while scan < bytes.len() && matches!(bytes[scan], b'b' | b'x' | b'm') {
-                    match bytes[scan] {
-                        b'b' => is_break = true,
-                        b'x' => is_ex = true,
-                        b'm' => is_mine = true,
-                        _ => {}
+                after_end = &after_end[rb + 1..];
+            }
+
+            while let Some(&b) = after_end.as_bytes().first() {
+                match b {
+                    b'b' | b'B' => {
+                        is_break = true;
+                        after_end = &after_end[1..];
                     }
-                    scan += 1;
+                    b'x' | b'X' => {
+                        is_ex = true;
+                        after_end = &after_end[1..];
+                    }
+                    b'm' | b'M' => {
+                        is_mine = true;
+                        after_end = &after_end[1..];
+                    }
+                    _ => break,
                 }
-                continue;
             }
-            scan += 1;
+
+            segments.push(SlideSegment {
+                shape,
+                start: cur_ep,
+                end: end_ep,
+                duration_sec: seg_dur,
+            });
+            cur_ep = end_ep;
+            rem = after_end;
         }
 
-        // 若路径末尾还有修饰符
-        let mut path_str = if let Some(fb) = first_bracket {
-            // 若是链式分段时长 `1-4[8:1]-7[8:1]`，保留完整不含尾部单括号的路径
-            if branch[fb..].contains("]-")
-                || branch[fb..].contains("]^")
-                || branch[fb..].contains("]<")
-                || branch[fb..].contains("]>")
-                || branch[fb..].contains("]p")
-                || branch[fb..].contains("]q")
-                || branch[fb..].contains("]v")
-                || branch[fb..].contains("]V")
-                || branch[fb..].contains("]s")
-                || branch[fb..].contains("]z")
-            {
-                branch
-            } else {
-                &branch[..fb]
-            }
-        } else {
-            branch
-        };
-
-        while let Some(&last) = path_str.as_bytes().last() {
-            if matches!(last, b'b' | b'x' | b'm') {
-                match last {
-                    b'b' => is_break = true,
-                    b'x' => is_ex = true,
-                    b'm' => is_mine = true,
-                    _ => {}
-                }
-                path_str = &path_str[..path_str.len() - 1];
-            } else {
-                break;
-            }
+        if segments.is_empty() {
+            return None;
         }
-
         if !found_timing {
-            total_dur = 60.0 / bpm.max(1.0);
+            total_dur = default_wait;
+        }
+        // 若仅末段写了总时长，清除单段 duration_sec 以示“按总弧长均分”
+        let timed_count = segments.iter().filter(|s| s.duration_sec.is_some()).count();
+        if timed_count != segments.len() {
+            for s in &mut segments {
+                s.duration_sec = None;
+            }
         }
 
-        (path_str, wait_sec, total_dur, is_break, is_ex, is_mine)
+        Some(SlideTrack {
+            segments,
+            wait_sec,
+            duration_sec: total_dur,
+            is_break,
+            is_ex,
+            is_mine,
+            is_fake: false,
+            image_override,
+            raw: branch.to_owned(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1595,15 +1859,22 @@ impl<'a> ParserContext<'a> {
         let body = raw_body.trim();
 
         // 标准 Simai 唯一原生命令：`<HS*rate>`
-        if cmd == "HS" && !body.contains('=') {
+        if cmd == "HS" && !body.contains('=') && !body.starts_with('(') {
             match body.parse::<f64>() {
                 Ok(v) if v.is_finite() => {
                     *hs = v;
+                    let span = self.line_idx.span(self.src, tok_start, tok_end);
                     self.chart.hs_changes.push(HsChange {
                         time_sec: time,
                         hs: v,
-                        span: self.line_idx.span(self.src, tok_start, tok_end),
+                        span,
                     });
+                    if self.options.enable_alpha
+                        && let Ok(evs) =
+                            parse_alpha_command(inner, time, bpm, self.current_stream, span)
+                    {
+                        self.chart.alpha_events.extend(evs);
+                    }
                 }
                 _ => {
                     self.diag(
@@ -1631,330 +1902,59 @@ impl<'a> ParserContext<'a> {
         }
 
         let span = self.line_idx.span(self.src, tok_start, tok_end);
-
-        // 1. 画面滤镜与特效命令（29 种完整覆盖）
-        if let Some(eff_kind) = AlphaEffectKind::from_name(&cmd) {
-            if let Some(ev) = parse_alpha_effect(eff_kind, body, time, bpm, span) {
-                self.chart.alpha_effects.push(ev);
-            } else {
+        match parse_alpha_command(inner, time, bpm, self.current_stream, span) {
+            Ok(evs) => self.chart.alpha_events.extend(evs),
+            Err(err) => {
                 self.diag(
                     DiagnosticSeverity::Error,
                     tok_start,
                     tok_end,
                     Some(time),
-                    format!("Alpha 滤镜参数格式错误: '<{inner}>'"),
+                    format!("Alpha 命令解析失败: {err} ('<{inner}>')"),
                 );
             }
-            return;
-        }
-
-        // 2. 音符控制、显示与媒体命令
-        match cmd.as_str() {
-            "SV" => self.apply_alpha_sv_hs(body, true),
-            "HS" => self.apply_alpha_sv_hs(body, false),
-            "SPAWN" => {
-                self.alpha.spawn_radius = if body.eq_ignore_ascii_case("NULL") {
-                    None
-                } else {
-                    body.parse::<f64>().ok()
-                };
-            }
-            "SPAWNMODE" => {
-                // 接受 Once / Continuous / NULL
-            }
-            "BOUNCE" => {
-                self.alpha.bounce_sec = if body.eq_ignore_ascii_case("NULL")
-                    || body.eq_ignore_ascii_case("FALSE")
-                {
-                    None
-                } else {
-                    parse_alpha_duration(body, bpm)
-                };
-            }
-            "DESTROY" => {
-                self.alpha.destroy_radius = if body.eq_ignore_ascii_case("NULL") {
-                    None
-                } else {
-                    body.parse::<f64>().ok()
-                };
-            }
-            "FAKE" => {
-                self.alpha.fake_global = matches!(
-                    body.to_ascii_uppercase().as_str(),
-                    "TRUE" | "1"
-                );
-            }
-            "COLOR" | "COLORV" => self.apply_alpha_color(body),
-            "SIZE" | "SIZEV" => self.apply_alpha_size(body),
-            "ALPHA" | "ALPHAV" => {
-                if body.eq_ignore_ascii_case("NULL") {
-                    self.alpha.alpha_global = 1.0;
-                } else if let Ok(v) = body.parse::<f32>() {
-                    self.alpha.alpha_global = v.clamp(0.0, 1.0);
-                }
-            }
-            "ANGLE" | "ANGLEV" => {
-                if body.eq_ignore_ascii_case("NULL") {
-                    self.alpha.angle_global = 0.0;
-                } else if let Ok(v) = body.parse::<f32>() {
-                    self.alpha.angle_global = v;
-                }
-            }
-            "TEXT" => {
-                if let Some(sub) = parse_alpha_subtitle(body, time, bpm, span) {
-                    self.chart.alpha_subtitles.push(sub);
-                } else {
-                    self.diag(
-                        DiagnosticSeverity::Error,
-                        tok_start,
-                        tok_end,
-                        Some(time),
-                        format!("Alpha TEXT 字幕参数格式错误: '<{inner}>'"),
-                    );
-                }
-            }
-            "JLINE" => {
-                let args = split_paren_args(body);
-                if let Some(first) = args.first()
-                    && let Some(c) = parse_hex_color(first)
-                {
-                    let trans = args
-                        .get(1)
-                        .and_then(|s| parse_alpha_duration(s, bpm))
-                        .unwrap_or(0.0);
-                    self.chart.alpha_display_events.push(AlphaDisplayEvent {
-                        time_sec: time,
-                        kind: AlphaDisplayEventKind::JudgeLineColor {
-                            color: c,
-                            transition_sec: trans,
-                        },
-                        span,
-                    });
-                }
-            }
-            "JUDGELINE" => {
-                let args = split_paren_args(body);
-                let style_id = args
-                    .first()
-                    .map(|s| {
-                        if s.eq_ignore_ascii_case("FALSE") {
-                            0
-                        } else if s.eq_ignore_ascii_case("TRUE") {
-                            1
-                        } else {
-                            s.parse::<u16>().unwrap_or(1)
-                        }
-                    })
-                    .unwrap_or(1);
-                let trans = args
-                    .get(1)
-                    .and_then(|s| parse_alpha_duration(s, bpm))
-                    .unwrap_or(0.0);
-                self.chart.alpha_display_events.push(AlphaDisplayEvent {
-                    time_sec: time,
-                    kind: AlphaDisplayEventKind::JudgeLineStyle {
-                        style_id,
-                        transition_sec: trans,
-                    },
-                    span,
-                });
-            }
-            "JUDGELINEEXPAND" => {
-                let args = split_paren_args(body);
-                let enabled = args
-                    .first()
-                    .map(|s| !s.eq_ignore_ascii_case("FALSE"))
-                    .unwrap_or(true);
-                let trans = args
-                    .get(1)
-                    .and_then(|s| parse_alpha_duration(s, bpm))
-                    .unwrap_or(0.0);
-                let cw = args
-                    .get(2)
-                    .map(|s| !s.eq_ignore_ascii_case("CCW") && s != "-1")
-                    .unwrap_or(true);
-                self.chart.alpha_display_events.push(AlphaDisplayEvent {
-                    time_sec: time,
-                    kind: AlphaDisplayEventKind::JudgeLineExpand {
-                        enabled,
-                        transition_sec: trans,
-                        clockwise: cw,
-                    },
-                    span,
-                });
-            }
-            "SHOWJUDGEINFO" | "SHOWCOMBOINFO" | "SHOWJUDGETEXT" => {
-                let args = split_paren_args(body);
-                let enabled = args
-                    .first()
-                    .map(|s| !s.eq_ignore_ascii_case("FALSE"))
-                    .unwrap_or(true);
-                let trans = args
-                    .get(1)
-                    .and_then(|s| parse_alpha_duration(s, bpm))
-                    .unwrap_or(0.0);
-                let kind = match cmd.as_str() {
-                    "SHOWJUDGEINFO" => AlphaDisplayEventKind::ShowJudgeInfo {
-                        enabled,
-                        transition_sec: trans,
-                    },
-                    "SHOWCOMBOINFO" => AlphaDisplayEventKind::ShowComboInfo {
-                        enabled,
-                        transition_sec: trans,
-                    },
-                    _ => AlphaDisplayEventKind::ShowJudgeText {
-                        enabled,
-                        transition_sec: trans,
-                    },
-                };
-                self.chart
-                    .alpha_display_events
-                    .push(AlphaDisplayEvent { time_sec: time, kind, span });
-            }
-            "OUTERBRIGHTNESS" | "INNERBRIGHTNESS" => {
-                let args = split_paren_args(body);
-                let val = args
-                    .first()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(1.0)
-                    .clamp(0.0, 1.0);
-                let trans = args
-                    .get(1)
-                    .and_then(|s| parse_alpha_duration(s, bpm))
-                    .unwrap_or(0.0);
-                let kind = if cmd == "OUTERBRIGHTNESS" {
-                    AlphaDisplayEventKind::OuterBrightness {
-                        value: val,
-                        transition_sec: trans,
-                    }
-                } else {
-                    AlphaDisplayEventKind::InnerBrightness {
-                        value: val,
-                        transition_sec: trans,
-                    }
-                };
-                self.chart
-                    .alpha_display_events
-                    .push(AlphaDisplayEvent { time_sec: time, kind, span });
-            }
-            "COMBODISPLAY" => {
-                let args = split_paren_args(body);
-                let mode = args.first().cloned().unwrap_or_else(|| "Combo".to_owned());
-                let trans = args
-                    .get(1)
-                    .and_then(|s| parse_alpha_duration(s, bpm))
-                    .unwrap_or(0.0);
-                self.chart.alpha_display_events.push(AlphaDisplayEvent {
-                    time_sec: time,
-                    kind: AlphaDisplayEventKind::ComboDisplay {
-                        mode,
-                        transition_sec: trans,
-                    },
-                    span,
-                });
-            }
-            "AUDIO" | "PVOVERLAY" => {
-                let args = split_paren_args(body);
-                let enabled = args
-                    .first()
-                    .map(|s| s.eq_ignore_ascii_case("TRUE"))
-                    .unwrap_or(false);
-                let path = args.get(1).map(|s| s.trim_matches('"').to_owned());
-                let kind = if cmd == "AUDIO" {
-                    AlphaDisplayEventKind::Audio { enabled, path }
-                } else {
-                    let trans = args
-                        .get(2)
-                        .and_then(|s| parse_alpha_duration(s, bpm))
-                        .unwrap_or(0.0);
-                    AlphaDisplayEventKind::PvOverlay {
-                        enabled,
-                        path,
-                        transition_sec: trans,
-                    }
-                };
-                self.chart
-                    .alpha_display_events
-                    .push(AlphaDisplayEvent { time_sec: time, kind, span });
-            }
-            _ => {
-                self.diag(
-                    DiagnosticSeverity::Warning,
-                    tok_start,
-                    tok_end,
-                    Some(time),
-                    format!("未知的 Alpha 命令: '<{inner}>'"),
-                );
-            }
-        }
-    }
-
-    fn apply_alpha_sv_hs(&mut self, body: &str, is_sv: bool) {
-        for part in split_csv_top_level(body) {
-            if let Some((raw_k, raw_v)) = part.split_once('=') {
-                let key = normalize_alpha_target(raw_k);
-                let map = if is_sv {
-                    &mut self.alpha.target_sv
-                } else {
-                    &mut self.alpha.target_hs
-                };
-                if raw_v.trim().eq_ignore_ascii_case("NULL") {
-                    map.remove(&key);
-                } else if let Ok(v) = raw_v.trim().parse::<f64>() {
-                    map.insert(key, v);
-                }
-            } else if is_sv {
-                if part.eq_ignore_ascii_case("NULL") {
-                    self.alpha.global_sv = 1.0;
-                } else if let Ok(v) = part.parse::<f64>() {
-                    self.alpha.global_sv = v;
-                }
-            }
-        }
-    }
-
-    fn apply_alpha_color(&mut self, body: &str) {
-        for part in split_csv_top_level(body) {
-            if let Some((raw_k, raw_v)) = part.split_once('=') {
-                let key = normalize_alpha_target(raw_k);
-                if raw_v.trim().eq_ignore_ascii_case("NULL") {
-                    self.alpha.target_color.remove(&key);
-                } else if let Some(c) = parse_hex_color(raw_v) {
-                    self.alpha.target_color.insert(key, c);
-                }
-            } else if part.eq_ignore_ascii_case("NULL") {
-                self.alpha.color_global = None;
-            } else if let Some(c) = parse_hex_color(part) {
-                self.alpha.color_global = Some(c);
-            }
-        }
-    }
-
-    fn apply_alpha_size(&mut self, body: &str) {
-        let trimmed = body.trim();
-        if trimmed.eq_ignore_ascii_case("NULL") {
-            self.alpha.scale_global = [1.0, 1.0];
-        } else if trimmed.starts_with('(') && trimmed.ends_with(')') {
-            let inner = &trimmed[1..trimmed.len() - 1];
-            let nums: Vec<f32> = inner
-                .split(',')
-                .filter_map(|s| s.trim().parse::<f32>().ok())
-                .collect();
-            if nums.len() == 2 {
-                self.alpha.scale_global = [nums[0], nums[1]];
-            }
-        } else if let Ok(s) = trimmed.parse::<f32>() {
-            self.alpha.scale_global = [s, s];
         }
     }
 }
 
-fn normalize_alpha_target(raw: &str) -> String {
-    let k = raw.trim().to_ascii_lowercase();
-    if k == "noise" {
-        "blockarea".to_owned()
+fn validate_relative_image_path(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().replace('\\', "/");
+    if cleaned.is_empty()
+        || cleaned.contains(':')
+        || cleaned.starts_with('/')
+        || cleaned.contains("//")
+        || cleaned.contains('\n')
+        || cleaned.contains('\r')
+        || cleaned.contains('\0')
+    {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if !(lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")) {
+        return None;
+    }
+    for part in cleaned.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+    }
+    Some(cleaned)
+}
+
+/// 识别以 `[ABCPQ0-9]*K` 开头的 SlideCode 片段（含终止符 `K`）。
+fn try_take_slidecode_prefix(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len()
+        && (matches!(bytes[end], b'A' | b'B' | b'C' | b'P' | b'Q')
+            || bytes[end].is_ascii_digit())
+    {
+        end += 1;
+    }
+    if end < bytes.len() && bytes[end] == b'K' {
+        Some((&s[..=end], &s[end + 1..]))
     } else {
-        k
+        None
     }
 }
 
@@ -1995,7 +1995,8 @@ fn parse_slide_endpoint(s: &str, alpha: bool) -> Option<(SlideEndpoint, &str)> {
 }
 
 fn is_slide_op_start(s: &str, alpha: bool) -> bool {
-    let Some(&b) = s.as_bytes().first() else {
+    let bytes = s.as_bytes();
+    let Some(&b) = bytes.first() else {
         return false;
     };
     if matches!(
@@ -2004,26 +2005,44 @@ fn is_slide_op_start(s: &str, alpha: bool) -> bool {
     ) {
         return true;
     }
-    if alpha && matches!(b, b'A' | b'B' | b'C' | b'P' | b'Q') && s.contains('K') {
-        return true;
+    if alpha {
+        if b == b'r' && bytes.get(1).is_some_and(|&n| n == b'p' || n == b'q') {
+            return true;
+        }
+        if matches!(b, b'P' | b'Q') && bytes.get(1).is_some_and(|n| n.is_ascii_digit()) {
+            return true;
+        }
+        if try_take_slidecode_prefix(s).is_some() {
+            return true;
+        }
     }
     false
 }
 
-fn contains_slide_operator(s: &str) -> bool {
+fn contains_slide_operator(s: &str, alpha: bool) -> bool {
+    let bytes = s.as_bytes();
     let mut in_brackets = false;
-    for b in s.bytes() {
+    for i in 0..bytes.len() {
+        let b = bytes[i];
         if b == b'[' {
             in_brackets = true;
         } else if b == b']' {
             in_brackets = false;
-        } else if !in_brackets
-            && matches!(
+        } else if !in_brackets {
+            if matches!(
                 b,
-                b'-' | b'^' | b'<' | b'>' | b'v' | b'p' | b'q' | b's' | b'z' | b'w' | b'V' | b'K'
-            )
-        {
-            return true;
+                b'-' | b'^' | b'<' | b'>' | b'v' | b'p' | b'q' | b's' | b'z' | b'w' | b'V'
+            ) {
+                return true;
+            }
+            if alpha
+                && (b == b'K'
+                    || (b == b'r' && bytes.get(i + 1).is_some_and(|&n| n == b'p' || n == b'q'))
+                    || (matches!(b, b'P' | b'Q')
+                        && bytes.get(i + 1).is_some_and(|n| n.is_ascii_digit())))
+            {
+                return true;
+            }
         }
     }
     false
@@ -2043,14 +2062,6 @@ pub fn parse_hold_duration(inner: &str, current_bpm: f64) -> Option<f64> {
 }
 
 /// 解析 Slide 方括号时长，返回 `(wait_sec, duration_sec)`。
-/// 完整覆盖标准 Simai 写法：
-/// - `[beat:count]`
-/// - `[bpm#beat:count]`
-/// - `[#sec]`
-/// - `[wait#sec]`
-/// - `[wait#bpm#beat:count]`
-/// - `[wait##sec]`
-/// - `[wait##beat:count]`
 pub fn parse_slide_duration(inner: &str, current_bpm: f64) -> Option<(f64, f64)> {
     let t = inner.trim();
     let default_wait = 60.0 / current_bpm.max(1.0);
@@ -2079,17 +2090,14 @@ pub fn parse_slide_duration(inner: &str, current_bpm: f64) -> Option<(f64, f64)>
         2 => {
             let lhs = parts[0].trim().parse::<f64>().ok()?;
             if parts[1].contains(':') {
-                // `[bpm#beat:count]`：等待时长与滑动时长均使用局部 BPM
                 let dur = parse_beat_ratio(parts[1], lhs)?;
                 Some((60.0 / lhs.max(1.0), dur))
             } else {
-                // `[wait#sec]`
                 let dur = parts[1].trim().parse::<f64>().ok()?;
                 Some((lhs.max(0.0), dur.max(0.0)))
             }
         }
         3 => {
-            // `[wait#bpm#beat:count]`
             let wait = parts[0].trim().parse::<f64>().ok()?;
             let bpm = parts[1].trim().parse::<f64>().ok().filter(|v| *v > 0.0)?;
             let dur = parse_beat_ratio(parts[2], bpm)?;
@@ -2107,328 +2115,6 @@ fn parse_beat_ratio(s: &str, bpm: f64) -> Option<f64> {
         return None;
     }
     Some(cnt * 240.0 / (div * bpm))
-}
-
-fn parse_alpha_duration(s: &str, bpm: f64) -> Option<f64> {
-    let t = s.trim();
-    if t.contains(':') {
-        parse_beat_ratio(t, bpm)
-    } else {
-        t.parse::<f64>().ok().filter(|v| *v >= 0.0 && v.is_finite())
-    }
-}
-
-fn parse_hex_color(raw: &str) -> Option<[f32; 4]> {
-    let t = raw.trim().trim_start_matches('#');
-    // 支持曲线过渡 `(FF0000,00BBFF,8:1,linear)`：取起始色作为基础渲染色
-    if t.starts_with('(') && t.ends_with(')') {
-        let first = t[1..t.len() - 1].split(',').next()?.trim();
-        return parse_hex_color(first);
-    }
-    if t.len() != 6 && t.len() != 8 {
-        return None;
-    }
-    let r = u8::from_str_radix(&t[0..2], 16).ok()? as f32 / 255.0;
-    let g = u8::from_str_radix(&t[2..4], 16).ok()? as f32 / 255.0;
-    let b = u8::from_str_radix(&t[4..6], 16).ok()? as f32 / 255.0;
-    let a = if t.len() == 8 {
-        u8::from_str_radix(&t[6..8], 16).ok()? as f32 / 255.0
-    } else {
-        1.0
-    };
-    Some([r, g, b, a])
-}
-
-fn parse_alpha_effect(
-    kind: AlphaEffectKind,
-    body: &str,
-    time_sec: f64,
-    bpm: f64,
-    span: SourceSpan,
-) -> Option<AlphaEffectEvent> {
-    let args = split_paren_args(body);
-    if args.is_empty() {
-        return None;
-    }
-    let first_upper = args[0].to_ascii_uppercase();
-    let mut color = None;
-    let mut secondary = 0.0_f32;
-    let mut flag = matches!(kind, AlphaEffectKind::Vignette);
-
-    if first_upper == "TRUE" {
-        let intensity = if kind == AlphaEffectKind::Tint {
-            color = args.get(1).and_then(|s| parse_hex_color(s));
-            args.get(2).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.5)
-        } else {
-            args.get(1).and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0)
-        };
-        if matches!(kind, AlphaEffectKind::Move | AlphaEffectKind::Shake) {
-            secondary = args.get(2).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
-        }
-        let trans_idx = if matches!(
-            kind,
-            AlphaEffectKind::Tint | AlphaEffectKind::Move | AlphaEffectKind::Shake
-        ) {
-            3
-        } else {
-            2
-        };
-        let transition_sec = args
-            .get(trans_idx)
-            .and_then(|s| parse_alpha_duration(s, bpm))
-            .unwrap_or(0.0);
-        if let Some(last) = args.last() {
-            if last.eq_ignore_ascii_case("FALSE") {
-                flag = false;
-            } else if last.eq_ignore_ascii_case("TRUE") && args.len() > 2 {
-                flag = true;
-            }
-        }
-        return Some(AlphaEffectEvent {
-            time_sec,
-            kind,
-            mode: AlphaEffectMode::StateOn { transition_sec },
-            intensity,
-            secondary,
-            color,
-            flag,
-            span,
-        });
-    }
-
-    if first_upper == "FALSE" {
-        let transition_sec = args
-            .get(1)
-            .and_then(|s| parse_alpha_duration(s, bpm))
-            .unwrap_or(0.0);
-        return Some(AlphaEffectEvent {
-            time_sec,
-            kind,
-            mode: AlphaEffectMode::StateOff { transition_sec },
-            intensity: 0.0,
-            secondary: 0.0,
-            color: None,
-            flag,
-            span,
-        });
-    }
-
-    if first_upper == "INSTANT" {
-        let intensity = args.get(1).and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0);
-        let duration_sec = args
-            .get(2)
-            .and_then(|s| parse_alpha_duration(s, bpm))
-            .unwrap_or(0.25);
-        return Some(AlphaEffectEvent {
-            time_sec,
-            kind,
-            mode: AlphaEffectMode::Instant { duration_sec },
-            intensity,
-            secondary,
-            color,
-            flag,
-            span,
-        });
-    }
-
-    // 兼容旧版 `(duration, strength)` 和 4 参数包络 `(attack, hold, release, strength)`
-    if args.len() >= 4 {
-        let attack = parse_alpha_duration(&args[0], bpm)?;
-        let hold = parse_alpha_duration(&args[1], bpm)?;
-        let release = parse_alpha_duration(&args[2], bpm)?;
-        let intensity = args[3].parse::<f32>().ok()?;
-        return Some(AlphaEffectEvent {
-            time_sec,
-            kind,
-            mode: AlphaEffectMode::Envelope {
-                attack_sec: attack,
-                hold_sec: hold,
-                release_sec: release,
-            },
-            intensity,
-            secondary,
-            color,
-            flag,
-            span,
-        });
-    }
-    if args.len() >= 2 {
-        let duration_sec = parse_alpha_duration(&args[0], bpm)?;
-        let intensity = args[1].parse::<f32>().ok()?;
-        return Some(AlphaEffectEvent {
-            time_sec,
-            kind,
-            mode: AlphaEffectMode::Instant { duration_sec },
-            intensity,
-            secondary,
-            color,
-            flag,
-            span,
-        });
-    }
-
-    None
-}
-
-fn parse_alpha_subtitle(
-    body: &str,
-    time_sec: f64,
-    bpm: f64,
-    span: SourceSpan,
-) -> Option<AlphaSubtitleEvent> {
-    let args = split_paren_args(body);
-    let first = args.first()?;
-    if first.len() < 2 || !first.starts_with('"') || !first.ends_with('"') {
-        return None;
-    }
-    let text = first[1..first.len() - 1].to_owned();
-    let mut sub = AlphaSubtitleEvent {
-        time_sec,
-        duration_sec: 2.0,
-        text,
-        x: 0.0,
-        y: 0.0,
-        size: 32.0,
-        font: "Default".to_owned(),
-        index: 0,
-        style: SubtitleStyle::Fade,
-        transition_sec: 0.15,
-        color: [1.0, 1.0, 1.0, 1.0],
-        origin_center: true,
-        span,
-    };
-
-    let has_named = args.iter().skip(1).any(|a| a.contains('='));
-    if has_named {
-        for arg in args.iter().skip(1) {
-            if let Some((k, v)) = arg.split_once('=') {
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "x" => {
-                        if let Ok(n) = v.trim().parse::<f32>() {
-                            sub.x = n;
-                        }
-                    }
-                    "y" => {
-                        if let Ok(n) = v.trim().parse::<f32>() {
-                            sub.y = n;
-                        }
-                    }
-                    "size" => {
-                        if let Ok(n) = v.trim().parse::<f32>() {
-                            sub.size = n;
-                        }
-                    }
-                    "font" => sub.font = v.trim().trim_matches('"').to_owned(),
-                    "index" => {
-                        if let Ok(n) = v.trim().parse::<u32>() {
-                            sub.index = n;
-                        }
-                    }
-                    "style" => {
-                        if v.trim().eq_ignore_ascii_case("Typewriter") {
-                            sub.style = SubtitleStyle::Typewriter;
-                        }
-                    }
-                    "transition" => {
-                        if let Some(d) = parse_alpha_duration(v, bpm) {
-                            sub.transition_sec = d;
-                        }
-                    }
-                    "color" => {
-                        if let Some(c) = parse_hex_color(v) {
-                            sub.color = c;
-                        }
-                    }
-                    "origin" => {
-                        sub.origin_center = !v.trim().eq_ignore_ascii_case("TopLeft");
-                    }
-                    _ => {}
-                }
-            } else if let Some(d) = parse_alpha_duration(arg, bpm) {
-                sub.duration_sec = d;
-            }
-        }
-    } else {
-        if let Some(d) = args.get(1).and_then(|s| parse_alpha_duration(s, bpm)) {
-            sub.duration_sec = d;
-        }
-        if let Some(x) = args.get(2).and_then(|s| s.parse::<f32>().ok()) {
-            sub.x = x;
-        }
-        if let Some(y) = args.get(3).and_then(|s| s.parse::<f32>().ok()) {
-            sub.y = y;
-        }
-        if let Some(sz) = args.get(4).and_then(|s| s.parse::<f32>().ok()) {
-            sub.size = sz;
-        }
-        if let Some(f) = args.get(5).filter(|s| !s.is_empty()) {
-            sub.font = f.trim_matches('"').to_owned();
-        }
-        if let Some(idx) = args.get(6).and_then(|s| s.parse::<u32>().ok()) {
-            sub.index = idx;
-        }
-        if let Some(st) = args.get(7)
-            && st.eq_ignore_ascii_case("Typewriter")
-        {
-            sub.style = SubtitleStyle::Typewriter;
-        }
-        if let Some(tr) = args.get(8).and_then(|s| parse_alpha_duration(s, bpm)) {
-            sub.transition_sec = tr;
-        }
-        if let Some(c) = args.get(9).and_then(|s| parse_hex_color(s)) {
-            sub.color = c;
-        }
-        if let Some(o) = args.get(10) {
-            sub.origin_center = !o.eq_ignore_ascii_case("TopLeft");
-        }
-    }
-
-    Some(sub)
-}
-
-fn split_paren_args(body: &str) -> Vec<String> {
-    let t = body.trim();
-    let inner = if t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
-        &t[1..t.len() - 1]
-    } else {
-        t
-    };
-    split_csv_top_level(inner)
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .collect()
-}
-
-fn split_csv_top_level(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut in_quotes = false;
-    let mut start = 0usize;
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
-            in_quotes = !in_quotes;
-        } else if !in_quotes {
-            if b == b'(' || b == b'[' {
-                depth += 1;
-            } else if b == b')' || b == b']' {
-                depth = depth.saturating_sub(1);
-            } else if b == b',' && depth == 0 {
-                out.push(s[start..i].trim());
-                start = i + 1;
-            }
-        }
-        i += 1;
-    }
-    if start <= s.len() {
-        let tail = s[start..].trim();
-        if !tail.is_empty() || !out.is_empty() {
-            out.push(tail);
-        }
-    }
-    out
 }
 
 fn split_top_level(s: &str, sep: u8) -> Vec<(&str, usize)> {
