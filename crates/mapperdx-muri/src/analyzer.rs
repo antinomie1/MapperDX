@@ -7,7 +7,7 @@ use mapperdx_simai::geometry::{
 };
 use mapperdx_simai::{Chart, Note, NoteKind, SlideEndpoint};
 
-use crate::config::MuriConfig;
+use crate::config::{JUDGE_TPS, MuriConfig};
 use crate::types::{MuriAlertLevel, MuriDiagnostic, MuriKind, MuriReport, PadWindow};
 
 /// 执行完整无理分析（静态检查 + 180 TPS 动态模拟）。
@@ -216,15 +216,15 @@ fn run_static_checks(notes: &[&Note], cfg: &MuriConfig, out: &mut Vec<MuriDiagno
                     if target.id == slide_note.id {
                         continue;
                     }
-                    // delta = slide_start - target.time_sec
-                    let delta = slide_start - target.time_sec;
-                    if delta.abs() <= head_tap_sec {
-                        let level = if delta.abs() <= 0.050 {
+                    // 启动时可顺手打同键；只有晚至少一个判定帧的音符才可能被提前蹭到。
+                    let delay = target.time_sec - slide_start;
+                    if (1.0 / JUDGE_TPS..=head_tap_sec).contains(&delay) {
+                        let level = if delay <= 0.050 {
                             MuriAlertLevel::Muri
                         } else {
                             MuriAlertLevel::Warning
                         };
-                        let delta_ms = delta * 1000.0;
+                        let delta_ms = -delay * 1000.0;
                         out.push(MuriDiagnostic {
                             kind: MuriKind::SlideHeadTap,
                             level,

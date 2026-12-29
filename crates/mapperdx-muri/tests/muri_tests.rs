@@ -31,8 +31,8 @@ fn detects_tap_on_slide_tail_collision() {
 
 #[test]
 fn detects_slide_head_tap_muri() {
-    // 120 BPM 下 1-5[4:1] 于 t=0.5s 启动；t=0.5s 同键位出现 1 号键外键
-    let src = "(120){4}\n1-5[4:1],1,,\nE\n";
+    // 120 BPM 下 1-5[4:1] 于 t=0.5s 启动；同键 Tap 晚 125ms
+    let src = "(120){16}\n1-5[4:1],,,,,1,,\nE\n";
     let parsed = parse_chart(src, ParseOptions::default());
     let report = analyze_muri(&parsed.chart, &MuriConfig::default());
     assert!(
@@ -89,4 +89,15 @@ fn clean_chart_has_no_muri() {
         report.diagnostics
     );
     assert!(!report.pad_windows.is_empty());
+}
+
+#[test]
+fn simultaneous_tap_can_start_a_slide() {
+    let src = "(150){16}4-8[8:1],8,,2,4,,3,,{12}8-2[8:1],7,7,68,,,\nE\n";
+    for enable_alpha in [false, true] {
+        let parsed = parse_chart(src, ParseOptions { enable_alpha, ..Default::default() });
+        assert!(parsed.diagnostics.is_empty());
+        let report = analyze_muri(&parsed.chart, &MuriConfig::default());
+        assert_eq!(report.summary.slide_head_tap, 0);
+    }
 }
