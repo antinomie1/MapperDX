@@ -101,3 +101,54 @@ fn simultaneous_tap_can_start_a_slide() {
         assert_eq!(report.summary.slide_head_tap, 0);
     }
 }
+
+fn analyze_alpha(body: &str) -> mapperdx_muri::MuriReport {
+    let parsed = parse_chart(
+        &format!("(120){{4}}\n{body},,\nE\n"),
+        ParseOptions {
+            enable_alpha: true,
+            ..Default::default()
+        },
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    analyze_muri(&parsed.chart, &MuriConfig::default())
+}
+
+#[test]
+fn alpha_slide_head_and_track_are_independent() {
+    for body in ["<FAKE*slide=true>1-5[4:1],1,5", "1-5m[4:1],1,5"] {
+        let report = analyze_alpha(body);
+        assert!(report.diagnostics.is_empty(), "{body}");
+        assert_eq!(report.pad_windows.len(), 3);
+    }
+    for body in ["<FAKE*star=true>1-5[4:1],1,5", "1m-5[4:1],1,5"] {
+        let report = analyze_alpha(body);
+        assert_eq!(report.summary.slide_head_tap, 0, "{body}");
+        assert_eq!(report.summary.tap_on_slide, 1, "{body}");
+        assert!(report.pad_windows.iter().all(|w| w.start_sec >= 0.5));
+    }
+}
+
+#[test]
+fn alpha_d_buttons_and_touch_slides_use_their_own_positions() {
+    let report = analyze_alpha("1dh[2:1],1/1d");
+    assert_eq!(report.summary.overlap, 1);
+    let hit = &report.diagnostics[0];
+    assert_eq!(hit.pad, mapperdx_simai::PadId::new('D', 1));
+    assert_eq!((hit.span.line, hit.span.col), (2, 12));
+    assert_eq!(Some(report.pad_windows[0].pad), hit.pad);
+
+    for body in ["1d-5d[4:1],1d,5d", "A1-E5[4:1],A1,E5"] {
+        let report = analyze_alpha(body);
+        assert_eq!(report.summary.slide_head_tap, 0, "{body}");
+        assert_eq!(report.summary.tap_on_slide, 1, "{body}");
+    }
+}
+
+#[test]
+fn alpha_only_counts_playable_actions() {
+    let report = analyze_alpha("1m/4m/XD1[8:1]/1~[1-5[4:1]],<FAKE*true>1/4/7/1-5[4:1]");
+    assert!(report.diagnostics.is_empty());
+    assert!(report.pad_windows.is_empty());
+    assert_eq!(analyze_alpha("<SV*2>1/4/7").summary.multi_touch, 1);
+}

@@ -1,14 +1,47 @@
 //! 静态与动态 180 TPS 无理分析核心算法。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use mapperdx_simai::geometry::{
-    PadId, SampledPath, Vec2, button_pos, hit_pads, pad_center, sample_slide_track,
+    PadId, SampledPath, Vec2, endpoint_pos, hit_pads, pad_center, sample_slide_track,
 };
-use mapperdx_simai::{Chart, Note, NoteKind, SlideEndpoint};
+use mapperdx_simai::{Chart, Note, NoteKind, SlideEndpoint, SlideTrack};
 
 use crate::config::{JUDGE_TPS, MuriConfig};
 use crate::types::{MuriAlertLevel, MuriDiagnostic, MuriKind, MuriReport, PadWindow};
+
+// 星星头和每条滑轨可分别设置 FAKE 或 Mine，不能按头部状态过滤整颗 Slide。
+fn head_endpoint(n: &Note) -> Option<SlideEndpoint> {
+    if !n.counts_for_score() || n.is_slide_no_head {
+        return None;
+    }
+    match n.kind {
+        NoteKind::Touch | NoteKind::TouchHold => n.touch_pad.map(SlideEndpoint::Touch),
+        NoteKind::NoiseZone => None,
+        _ if n.is_d_lane => Some(SlideEndpoint::DButton(n.lane)),
+        _ => Some(SlideEndpoint::Button(n.lane)),
+    }
+}
+
+fn playable_tracks(n: &Note) -> impl Iterator<Item = (usize, &SlideTrack)> {
+    n.slides.iter().enumerate().filter(|(_, tr)| !tr.is_fake && !tr.is_mine)
+}
+
+fn endpoint_pad(ep: SlideEndpoint) -> Option<PadId> {
+    match ep {
+        SlideEndpoint::Button(lane) => PadId::new('A', lane),
+        SlideEndpoint::DButton(lane) => PadId::new('D', lane),
+        SlideEndpoint::Touch(pad) => Some(pad),
+    }
+}
+
+fn endpoint_label(ep: SlideEndpoint) -> String {
+    match ep {
+        SlideEndpoint::Button(lane) => format!("键位 {lane}"),
+        SlideEndpoint::DButton(lane) => format!("键位 {lane}d"),
+        SlideEndpoint::Touch(pad) => format!("触控区 {pad}"),
+    }
+}
 
 /// 执行完整无理分析（静态检查 + 180 TPS 动态模拟）。
 pub fn analyze_muri(chart: &Chart, config: &MuriConfig) -> MuriReport {
@@ -17,7 +50,7 @@ pub fn analyze_muri(chart: &Chart, config: &MuriConfig) -> MuriReport {
     let active_notes: Vec<&Note> = chart
         .notes
         .iter()
-        .filter(|n| n.counts_for_score())
+        .filter(|n| head_endpoint(n).is_some() || playable_tracks(n).next().is_some())
         .collect();
 
     if active_notes.is_empty() {
@@ -94,46 +127,24 @@ fn run_static_checks(notes: &[&Note], cfg: &MuriConfig, out: &mut Vec<MuriDiagno
     let collide_warn_sec = cfg.tap_on_slide_warning_ms / 1000.0;
     let head_tap_sec = cfg.slide_head_tap_ms / 1000.0;
 
-    // 按外圈键位 1..=8 分组所有外键事件（Tap / Hold / 有头 Slide 星星头）
-    let mut lane_events: [Vec<&Note>; 8] = std::array::from_fn(|_| Vec::new());
-    // 按 33 触控区分组 Touch / TouchHold
-    let mut pad_events: [Vec<&Note>; 33] = std::array::from_fn(|_| Vec::new());
-
+    // 外键和 Touch 即使点亮同一传感器，也属于不同的判定队列。
+    let mut events: HashMap<SlideEndpoint, Vec<&Note>> = HashMap::new();
     for &n in notes {
-        match n.kind {
-            NoteKind::Tap | NoteKind::Hold => {
-                if (1..=8).contains(&n.lane) && !n.is_d_lane {
-                    lane_events[(n.lane - 1) as usize].push(n);
-                }
-            }
-            NoteKind::Slide => {
-                if !n.is_slide_no_head && (1..=8).contains(&n.lane) && !n.is_d_lane {
-                    lane_events[(n.lane - 1) as usize].push(n);
-                }
-            }
-            NoteKind::Touch | NoteKind::TouchHold => {
-                if let Some(pad) = n.touch_pad {
-                    pad_events[pad.dense_index()].push(n);
-                }
-            }
-            NoteKind::NoiseZone => {}
+        if let Some(ep) = head_endpoint(n) {
+            events.entry(ep).or_default().push(n);
         }
     }
 
-    // 1A. 外圈叠键无理（同键 Tap/Hold/StarHead 重叠）
-    for (lane_idx, evs) in lane_events.iter().enumerate() {
-        let lane = (lane_idx + 1) as u8;
-        let pad = PadId::new('A', lane);
+    // 1A. 同键或同触控区叠键
+    for (&ep, evs) in &events {
+        let pad = endpoint_pad(ep);
         for i in 0..evs.len() {
             let a = evs[i];
-            let a_end = if a.kind == NoteKind::Hold {
-                a.time_sec + a.hold_sec
-            } else {
-                a.time_sec
-            };
+            let hold = matches!(a.kind, NoteKind::Hold | NoteKind::TouchHold);
+            let a_end = if hold { a.time_sec + a.hold_sec } else { a.time_sec };
             for &b in &evs[i + 1..] {
                 let dt = b.time_sec - a.time_sec;
-                let inside_hold = a.kind == NoteKind::Hold
+                let inside_hold = hold
                     && a.hold_sec > 1.0 / 60.0
                     && b.time_sec < a_end + overlap_sec;
                 if dt <= overlap_sec || inside_hold {
@@ -147,10 +158,10 @@ fn run_static_checks(notes: &[&Note], cfg: &MuriConfig, out: &mut Vec<MuriDiagno
                         span: b.span,
                         delta_ms: Some(delta_ms),
                         pad,
-                        title: format!("键位 {lane} 叠键无理"),
+                        title: format!("{} 叠键无理", endpoint_label(ep)),
                         detail: format!(
-                            "\"{}\" (L{},C{}) 与 \"{}\" (L{},C{}) 在 {} 号键重叠 ({:+.0} ms)",
-                            b.raw, b.span.line, b.span.col, a.raw, a.span.line, a.span.col, lane, delta_ms
+                            "\"{}\" (L{},C{}) 与 \"{}\" (L{},C{}) 在{}重叠 ({:+.0} ms)",
+                            b.raw, b.span.line, b.span.col, a.raw, a.span.line, a.span.col, endpoint_label(ep), delta_ms
                         ),
                     });
                 } else if b.time_sec > a_end + overlap_sec {
@@ -160,59 +171,19 @@ fn run_static_checks(notes: &[&Note], cfg: &MuriConfig, out: &mut Vec<MuriDiagno
         }
     }
 
-    // 1B. Touch / TouchHold 同区叠键无理
-    for (pad_idx, evs) in pad_events.iter().enumerate() {
-        let pad = PadId::from_dense_index(pad_idx);
-        for i in 0..evs.len() {
-            let a = evs[i];
-            let a_end = if a.kind == NoteKind::TouchHold {
-                a.time_sec + a.hold_sec
-            } else {
-                a.time_sec
-            };
-            for &b in &evs[i + 1..] {
-                let dt = b.time_sec - a.time_sec;
-                let inside_hold = a.kind == NoteKind::TouchHold
-                    && a.hold_sec > 1.0 / 60.0
-                    && b.time_sec < a_end + overlap_sec;
-                if dt <= overlap_sec || inside_hold {
-                    let delta_ms = dt * 1000.0;
-                    out.push(MuriDiagnostic {
-                        kind: MuriKind::Overlap,
-                        level: MuriAlertLevel::Muri,
-                        time_sec: b.time_sec,
-                        note_id: b.id,
-                        cause_note_id: Some(a.id),
-                        span: b.span,
-                        delta_ms: Some(delta_ms),
-                        pad,
-                        title: format!("触控区 {} 叠键无理", pad.map(|p| p.to_string()).unwrap_or_default()),
-                        detail: format!(
-                            "\"{}\" (L{},C{}) 与 \"{}\" (L{},C{}) 在触控区重叠 ({:+.0} ms)",
-                            b.raw, b.span.line, b.span.col, a.raw, a.span.line, a.span.col, delta_ms
-                        ),
-                    });
-                } else if b.time_sec > a_end + overlap_sec {
-                    break;
-                }
-            }
-        }
-    }
-
-    // 1C. 撞尾无理（TapOnSlide）与 外键无理（SlideHeadTap）
+    // 1B. 撞尾无理（TapOnSlide）与外键无理（SlideHeadTap）
     for &slide_note in notes {
         if slide_note.kind != NoteKind::Slide {
             continue;
         }
-        for track in &slide_note.slides {
+        for (_, track) in playable_tracks(slide_note) {
             let slide_start = track.start_time(slide_note.time_sec);
             let slide_end = track.end_time(slide_note.time_sec);
 
-            // 外键无理：检查滑星起点对应外键在 slide_start 附近是否有其他 Tap/Hold/StarHead
-            if let Some(start_lane) = track.segments.first().and_then(|s| s.start.as_button())
-                && (1..=8).contains(&start_lane)
+            if let Some(start) = track.segments.first().map(|s| s.start)
+                && let Some(targets) = events.get(&start)
             {
-                for &target in &lane_events[(start_lane - 1) as usize] {
+                for &target in targets {
                     if target.id == slide_note.id {
                         continue;
                     }
@@ -233,8 +204,8 @@ fn run_static_checks(notes: &[&Note], cfg: &MuriConfig, out: &mut Vec<MuriDiagno
                             cause_note_id: Some(slide_note.id),
                             span: target.span,
                             delta_ms: Some(delta_ms),
-                            pad: PadId::new('A', start_lane),
-                            title: format!("键位 {start_lane} 外键无理"),
+                            pad: endpoint_pad(start),
+                            title: format!("{} 外键无理", endpoint_label(start)),
                             detail: format!(
                                 "\"{}\" (L{},C{}) 可能被滑星 \"{}\" (L{},C{}) 启动蹭到 ({:+.0} ms)",
                                 target.raw,
@@ -250,30 +221,27 @@ fn run_static_checks(notes: &[&Note], cfg: &MuriConfig, out: &mut Vec<MuriDiagno
                 }
             }
 
-            // 撞尾无理：检查滑星终点对应外键在 slide_end 附近是否有 Tap/Hold/StarHead
-            let end_lanes: Vec<u8> = if track.is_wifi() {
-                if let Some(el) = track.end_endpoint().and_then(SlideEndpoint::as_button) {
-                    vec![
-                        mapperdx_simai::geometry::wrap_lane(el as i32 - 1),
-                        el,
-                        mapperdx_simai::geometry::wrap_lane(el as i32 + 1),
-                    ]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                track
-                    .end_endpoint()
-                    .and_then(SlideEndpoint::as_button)
-                    .into_iter()
-                    .collect()
+            let Some(end) = track.end_endpoint() else {
+                continue;
             };
-
-            for end_lane in end_lanes {
-                if !(1..=8).contains(&end_lane) {
+            // Wifi 终点同时覆盖相邻两键。
+            let mut ends = [Some(end), None, None];
+            if track.is_wifi() {
+                let neighbor = |offset| {
+                    let lane = mapperdx_simai::geometry::wrap_lane(end.lane_or_zero() as i32 + offset);
+                    match end {
+                        SlideEndpoint::Button(_) => Some(SlideEndpoint::Button(lane)),
+                        SlideEndpoint::DButton(_) => Some(SlideEndpoint::DButton(lane)),
+                        SlideEndpoint::Touch(_) => None,
+                    }
+                };
+                ends = [neighbor(-1), Some(end), neighbor(1)];
+            }
+            for end in ends.into_iter().flatten() {
+                let Some(targets) = events.get(&end) else {
                     continue;
-                }
-                for &target in &lane_events[(end_lane - 1) as usize] {
+                };
+                for &target in targets {
                     if target.id == slide_note.id {
                         continue;
                     }
@@ -293,8 +261,8 @@ fn run_static_checks(notes: &[&Note], cfg: &MuriConfig, out: &mut Vec<MuriDiagno
                             cause_note_id: Some(slide_note.id),
                             span: target.span,
                             delta_ms: Some(delta_ms),
-                            pad: PadId::new('A', end_lane),
-                            title: format!("键位 {end_lane} 撞尾无理"),
+                            pad: endpoint_pad(end),
+                            title: format!("{} 撞尾无理", endpoint_label(end)),
                             detail: format!(
                                 "\"{}\" (L{},C{}) 可能被滑星 \"{}\" (L{},C{}) 尾端蹭到 ({:+.0} ms)",
                                 target.raw,
@@ -324,130 +292,77 @@ fn build_pad_timelines(
     let rel = cfg.release_delay_sec;
 
     for (note_idx, &n) in notes.iter().enumerate() {
-        match n.kind {
-            NoteKind::Tap => {
-                if (1..=8).contains(&n.lane)
-                    && let Some(pad) = PadId::new('A', n.lane)
-                {
-                    timelines[pad.dense_index()].push(PadWindow {
-                        pad,
-                        start_sec: n.time_sec,
-                        end_sec: n.time_sec + rel,
-                        source_note_id: n.id,
-                        is_muri_conflict: false,
-                    });
-                }
-            }
-            NoteKind::Hold => {
-                if (1..=8).contains(&n.lane)
-                    && let Some(pad) = PadId::new('A', n.lane)
-                {
-                    timelines[pad.dense_index()].push(PadWindow {
-                        pad,
-                        start_sec: n.time_sec,
-                        end_sec: n.time_sec + n.hold_sec.max(rel) + rel,
-                        source_note_id: n.id,
-                        is_muri_conflict: false,
-                    });
-                }
-            }
-            NoteKind::Touch => {
-                if let Some(pad) = n.touch_pad {
-                    timelines[pad.dense_index()].push(PadWindow {
-                        pad,
-                        start_sec: n.time_sec,
-                        end_sec: n.time_sec + rel,
-                        source_note_id: n.id,
-                        is_muri_conflict: false,
-                    });
-                }
-            }
-            NoteKind::TouchHold => {
-                if let Some(pad) = n.touch_pad {
-                    timelines[pad.dense_index()].push(PadWindow {
-                        pad,
-                        start_sec: n.time_sec,
-                        end_sec: n.time_sec + n.hold_sec.max(rel) + rel,
-                        source_note_id: n.id,
-                        is_muri_conflict: false,
-                    });
-                }
-            }
-            NoteKind::Slide => {
-                // 有头 Slide 星星头本身按下对应 A 区
-                if !n.is_slide_no_head
-                    && (1..=8).contains(&n.lane)
-                    && let Some(pad) = PadId::new('A', n.lane)
-                {
-                    timelines[pad.dense_index()].push(PadWindow {
-                        pad,
-                        start_sec: n.time_sec,
-                        end_sec: n.time_sec + rel,
-                        source_note_id: n.id,
-                        is_muri_conflict: false,
-                    });
-                }
+        if let Some(pad) = head_endpoint(n).and_then(endpoint_pad) {
+            let hold = match n.kind {
+                NoteKind::Hold | NoteKind::TouchHold => n.hold_sec.max(rel),
+                _ => 0.0,
+            };
+            timelines[pad.dense_index()].push(PadWindow {
+                pad,
+                start_sec: n.time_sec,
+                end_sec: n.time_sec + hold + rel,
+                source_note_id: n.id,
+                is_muri_conflict: false,
+            });
+        }
 
-                // 沿每条 Slide 轨迹以 60Hz 步进采样手部扫过的触控区
-                for (tr_idx, track) in n.slides.iter().enumerate() {
-                    let paths = sample_slide_track(track);
-                    let t_start = track.start_time(n.time_sec);
-                    let dur = track.duration_sec.max(1.0 / 60.0);
-                    let radius = if track.is_wifi() {
-                        cfg.wifi_radius_norm()
-                    } else {
-                        hand_r
-                    };
-                    let steps = ((dur * 60.0).ceil() as usize).clamp(8, 120);
-                    let dt = dur / steps as f64;
+        // 沿每条 Slide 轨迹以 60Hz 步进采样手部扫过的触控区
+        for (tr_idx, track) in playable_tracks(n) {
+            let paths = sample_slide_track(track);
+            let t_start = track.start_time(n.time_sec);
+            let dur = track.duration_sec.max(1.0 / 60.0);
+            let radius = if track.is_wifi() {
+                cfg.wifi_radius_norm()
+            } else {
+                hand_r
+            };
+            let steps = ((dur * 60.0).ceil() as usize).clamp(8, 120);
+            let dt = dur / steps as f64;
 
-                    for path in &paths {
-                        let mut active_start: [Option<f64>; 33] = [None; 33];
-                        for s in 0..=steps {
-                            let frac = s as f64 / steps as f64;
-                            let t = t_start + frac * dur;
-                            let (pos, _) = path.sample(frac);
-                            let mut now_hit = [false; 33];
-                            for pad in hit_pads(pos, radius) {
-                                now_hit[pad.dense_index()] = true;
+            for path in &paths {
+                let mut active_start: [Option<f64>; 33] = [None; 33];
+                for s in 0..=steps {
+                    let frac = s as f64 / steps as f64;
+                    let t = t_start + frac * dur;
+                    let (pos, _) = path.sample(frac);
+                    let mut now_hit = [false; 33];
+                    for pad in hit_pads(pos, radius) {
+                        now_hit[pad.dense_index()] = true;
+                    }
+                    for idx in 0..33 {
+                        if now_hit[idx] {
+                            if active_start[idx].is_none() {
+                                active_start[idx] = Some(t);
                             }
-                            for idx in 0..33 {
-                                if now_hit[idx] {
-                                    if active_start[idx].is_none() {
-                                        active_start[idx] = Some(t);
-                                    }
-                                } else if let Some(st) = active_start[idx].take()
-                                    && let Some(pad) = PadId::from_dense_index(idx)
-                                {
-                                    timelines[idx].push(PadWindow {
-                                        pad,
-                                        start_sec: st,
-                                        end_sec: t + dt + rel,
-                                        source_note_id: n.id,
-                                        is_muri_conflict: false,
-                                    });
-                                }
-                            }
-                        }
-                        for (idx, st_opt) in active_start.into_iter().enumerate() {
-                            if let Some(st) = st_opt
-                                && let Some(pad) = PadId::from_dense_index(idx)
-                            {
-                                timelines[idx].push(PadWindow {
-                                    pad,
-                                    start_sec: st,
-                                    end_sec: t_start + dur + rel,
-                                    source_note_id: n.id,
-                                    is_muri_conflict: false,
-                                });
-                            }
+                        } else if let Some(st) = active_start[idx].take()
+                            && let Some(pad) = PadId::from_dense_index(idx)
+                        {
+                            timelines[idx].push(PadWindow {
+                                pad,
+                                start_sec: st,
+                                end_sec: t + dt + rel,
+                                source_note_id: n.id,
+                                is_muri_conflict: false,
+                            });
                         }
                     }
-
-                    slide_paths.push((note_idx, tr_idx, paths));
+                }
+                for (idx, st_opt) in active_start.into_iter().enumerate() {
+                    if let Some(st) = st_opt
+                        && let Some(pad) = PadId::from_dense_index(idx)
+                    {
+                        timelines[idx].push(PadWindow {
+                            pad,
+                            start_sec: st,
+                            end_sec: t_start + dur + rel,
+                            source_note_id: n.id,
+                            is_muri_conflict: false,
+                        });
+                    }
                 }
             }
-            NoteKind::NoiseZone => {}
+
+            slide_paths.push((note_idx, tr_idx, paths));
         }
     }
 }
@@ -646,44 +561,16 @@ fn run_multi_touch_check(
         let mut actions: Vec<(Vec2, &Note)> = Vec::new();
 
         for &n in notes {
-            match n.kind {
-                NoteKind::Tap => {
-                    if (n.time_sec - t).abs() <= 0.018 && (1..=8).contains(&n.lane) {
-                        actions.push((button_pos(n.lane), n));
-                    }
-                }
-                NoteKind::Hold => {
+            let active = match n.kind {
+                NoteKind::Hold | NoteKind::TouchHold => {
                     // Hold 释放前 33ms 允许提前松手
                     let hold_active_end = n.time_sec + (n.hold_sec - 0.033).max(0.0);
-                    if t >= n.time_sec - 0.015 && t <= hold_active_end + 0.005 && (1..=8).contains(&n.lane) {
-                        actions.push((button_pos(n.lane), n));
-                    }
+                    t >= n.time_sec - 0.015 && t <= hold_active_end + 0.005
                 }
-                NoteKind::Touch => {
-                    if (n.time_sec - t).abs() <= 0.018
-                        && let Some(pad) = n.touch_pad
-                    {
-                        actions.push((pad_center(pad), n));
-                    }
-                }
-                NoteKind::TouchHold => {
-                    let hold_active_end = n.time_sec + (n.hold_sec - 0.033).max(0.0);
-                    if t >= n.time_sec - 0.015
-                        && t <= hold_active_end + 0.005
-                        && let Some(pad) = n.touch_pad
-                    {
-                        actions.push((pad_center(pad), n));
-                    }
-                }
-                NoteKind::Slide => {
-                    if !n.is_slide_no_head
-                        && (n.time_sec - t).abs() <= 0.018
-                        && (1..=8).contains(&n.lane)
-                    {
-                        actions.push((button_pos(n.lane), n));
-                    }
-                }
-                NoteKind::NoiseZone => {}
+                _ => (n.time_sec - t).abs() <= 0.018,
+            };
+            if active && let Some(ep) = head_endpoint(n) {
+                actions.push((endpoint_pos(ep), n));
             }
         }
 
@@ -735,7 +622,7 @@ fn run_multi_touch_check(
                 cause_note_id: None,
                 span: lead.span,
                 delta_ms: None,
-                pad: lead.touch_pad.or_else(|| PadId::new('A', lead.lane)),
+                pad: head_endpoint(lead).and_then(endpoint_pad),
                 title: format!("多押无理（需 {} 只手）", clusters.len()),
                 detail: format!(
                     "该时刻可能形成 {} 押：{}",
