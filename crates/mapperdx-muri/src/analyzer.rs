@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use mapperdx_simai::geometry::{
     PadId, SampledPath, Vec2, endpoint_pos, hit_pads, pad_center, sample_slide_track,
+    wifi_endpoints,
 };
 use mapperdx_simai::{Chart, Note, NoteKind, SlideEndpoint, SlideTrack};
 
@@ -43,6 +44,46 @@ fn endpoint_label(ep: SlideEndpoint) -> String {
     }
 }
 
+/// 为 TouchSlide（拆分为独立 Touch 头 + 无头 Slide 体）映射 `slide.id -> head.id`。
+fn map_touch_slide_heads(notes: &[&Note]) -> HashMap<usize, usize> {
+    let mut touch_heads: HashMap<(i32, usize, PadId, usize, usize), usize> = HashMap::new();
+    for &n in notes {
+        if n.kind == NoteKind::Touch
+            && let Some(pad) = n.touch_pad
+            && n.span.byte_start < n.span.byte_end
+        {
+            touch_heads.insert(
+                (
+                    n.stream,
+                    n.group_index,
+                    pad,
+                    n.span.byte_start,
+                    n.span.byte_end,
+                ),
+                n.id,
+            );
+        }
+    }
+    let mut map = HashMap::new();
+    for &n in notes {
+        if n.kind == NoteKind::Slide
+            && n.is_slide_no_head
+            && let Some(pad) = n.touch_pad
+            && n.span.byte_start < n.span.byte_end
+            && let Some(&head_id) = touch_heads.get(&(
+                n.stream,
+                n.group_index,
+                pad,
+                n.span.byte_start,
+                n.span.byte_end,
+            ))
+        {
+            map.insert(n.id, head_id);
+        }
+    }
+    map
+}
+
 /// 执行完整无理分析（静态检查 + 180 TPS 动态模拟）。
 pub fn analyze_muri(chart: &Chart, config: &MuriConfig) -> MuriReport {
     let mut report = MuriReport::default();
@@ -57,8 +98,15 @@ pub fn analyze_muri(chart: &Chart, config: &MuriConfig) -> MuriReport {
         return report;
     }
 
+    let touch_slide_heads = map_touch_slide_heads(&active_notes);
+
     // 1. 静态检查：叠键无理、撞尾无理、外键无理
-    run_static_checks(&active_notes, config, &mut report.diagnostics);
+    run_static_checks(
+        &active_notes,
+        &touch_slide_heads,
+        config,
+        &mut report.diagnostics,
+    );
 
     // 2. 构建全谱面 33 触控区激活时间窗，执行动态内屏无理与多押无理检测
     if config.enable_dynamic {
@@ -77,6 +125,7 @@ pub fn analyze_muri(chart: &Chart, config: &MuriConfig) -> MuriReport {
         // 内屏无理检测（Slide 轨迹被其他操作提前蹭掉）
         run_slide_too_fast_check(
             &active_notes,
+            &touch_slide_heads,
             &slide_paths,
             &pad_timelines,
             config,
@@ -121,7 +170,12 @@ pub fn analyze_muri(chart: &Chart, config: &MuriConfig) -> MuriReport {
 }
 
 /// 静态检测：叠键、撞尾、外键无理。
-fn run_static_checks(notes: &[&Note], cfg: &MuriConfig, out: &mut Vec<MuriDiagnostic>) {
+fn run_static_checks(
+    notes: &[&Note],
+    touch_slide_heads: &HashMap<usize, usize>,
+    cfg: &MuriConfig,
+    out: &mut Vec<MuriDiagnostic>,
+) {
     let overlap_sec = cfg.overlap_threshold_ms / 1000.0;
     let collide_sec = cfg.static_tap_on_slide_ms / 1000.0;
     let collide_warn_sec = cfg.tap_on_slide_warning_ms / 1000.0;
@@ -176,6 +230,7 @@ fn run_static_checks(notes: &[&Note], cfg: &MuriConfig, out: &mut Vec<MuriDiagno
         if slide_note.kind != NoteKind::Slide {
             continue;
         }
+        let companion_head = touch_slide_heads.get(&slide_note.id).copied();
         for (_, track) in playable_tracks(slide_note) {
             let slide_start = track.start_time(slide_note.time_sec);
             let slide_end = track.end_time(slide_note.time_sec);
@@ -184,7 +239,7 @@ fn run_static_checks(notes: &[&Note], cfg: &MuriConfig, out: &mut Vec<MuriDiagno
                 && let Some(targets) = events.get(&start)
             {
                 for &target in targets {
-                    if target.id == slide_note.id {
+                    if target.id == slide_note.id || companion_head == Some(target.id) {
                         continue;
                     }
                     // 启动时可顺手打同键；只有晚至少一个判定帧的音符才可能被提前蹭到。
@@ -225,24 +280,17 @@ fn run_static_checks(notes: &[&Note], cfg: &MuriConfig, out: &mut Vec<MuriDiagno
                 continue;
             };
             // Wifi 终点同时覆盖相邻两键。
-            let mut ends = [Some(end), None, None];
-            if track.is_wifi() {
-                let neighbor = |offset| {
-                    let lane = mapperdx_simai::geometry::wrap_lane(end.lane_or_zero() as i32 + offset);
-                    match end {
-                        SlideEndpoint::Button(_) => Some(SlideEndpoint::Button(lane)),
-                        SlideEndpoint::DButton(_) => Some(SlideEndpoint::DButton(lane)),
-                        SlideEndpoint::Touch(_) => None,
-                    }
-                };
-                ends = [neighbor(-1), Some(end), neighbor(1)];
-            }
+            let ends = if track.is_wifi() {
+                wifi_endpoints(end)
+            } else {
+                [Some(end), None, None]
+            };
             for end in ends.into_iter().flatten() {
                 let Some(targets) = events.get(&end) else {
                     continue;
                 };
                 for &target in targets {
-                    if target.id == slide_note.id {
+                    if target.id == slide_note.id || companion_head == Some(target.id) {
                         continue;
                     }
                     let delta = slide_end - target.time_sec;
@@ -370,6 +418,7 @@ fn build_pad_timelines(
 /// 动态内屏无理检测：追踪 Slide 检查点是否被其他音符提前蹭完。
 fn run_slide_too_fast_check(
     notes: &[&Note],
+    touch_slide_heads: &HashMap<usize, usize>,
     slide_paths: &[(usize, usize, Vec<SampledPath>)],
     timelines: &[Vec<PadWindow>; 33],
     cfg: &MuriConfig,
@@ -377,6 +426,7 @@ fn run_slide_too_fast_check(
 ) {
     for &(note_idx, tr_idx, ref paths) in slide_paths {
         let note = notes[note_idx];
+        let companion_head = touch_slide_heads.get(&note.id).copied();
         let track = &note.slides[tr_idx];
         let t_start = track.start_time(note.time_sec);
         let t_end = track.end_time(note.time_sec);
@@ -404,6 +454,7 @@ fn run_slide_too_fast_check(
                 earliest_accept,
                 early_cutoff,
                 note.id,
+                companion_head,
                 timelines,
             ) else {
                 all_lanes_early = false;
@@ -479,6 +530,7 @@ fn simulate_checkpoints_other_notes(
     start_after: f64,
     cutoff: f64,
     self_note_id: usize,
+    self_head_id: Option<usize>,
     timelines: &[Vec<PadWindow>; 33],
 ) -> Option<(f64, Option<usize>)> {
     let mut cur_time = start_after;
@@ -487,15 +539,25 @@ fn simulate_checkpoints_other_notes(
 
     while cp_idx < checkpoints.len() {
         let cur_pad = checkpoints[cp_idx];
-        let mut best_hit = earliest_other_hit(&timelines[cur_pad.dense_index()], cur_time, cutoff, self_note_id)
-            .map(|(t, cid)| (t, cid, cp_idx + 1));
+        let mut best_hit = earliest_other_hit(
+            &timelines[cur_pad.dense_index()],
+            cur_time,
+            cutoff,
+            self_note_id,
+            self_head_id,
+        )
+        .map(|(t, cid)| (t, cid, cp_idx + 1));
 
         // 若不是最后一个检查点，允许跳过当前检查点直接命中下一个
         if cp_idx + 1 < checkpoints.len() {
             let next_pad = checkpoints[cp_idx + 1];
-            if let Some((t2, cid2)) =
-                earliest_other_hit(&timelines[next_pad.dense_index()], cur_time, cutoff, self_note_id)
-            {
+            if let Some((t2, cid2)) = earliest_other_hit(
+                &timelines[next_pad.dense_index()],
+                cur_time,
+                cutoff,
+                self_note_id,
+                self_head_id,
+            ) {
                 let take_skip = match best_hit {
                     Some((t1, _, _)) => t2 < t1,
                     None => true,
@@ -520,9 +582,10 @@ fn earliest_other_hit(
     min_time: f64,
     max_time: f64,
     self_note_id: usize,
+    self_head_id: Option<usize>,
 ) -> Option<(f64, usize)> {
     for w in windows {
-        if w.source_note_id == self_note_id {
+        if w.source_note_id == self_note_id || self_head_id == Some(w.source_note_id) {
             continue;
         }
         if w.start_sec > max_time {

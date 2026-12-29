@@ -339,3 +339,40 @@ fn miacode_authoring_transforms_and_bookmarks() {
     assert_eq!(commas, 4);
     assert!((beats - 2.0).abs() < 1e-6);
 }
+
+#[test]
+fn sample_alpha_d_button_wifi_preserves_d_endpoints() {
+    use mapperdx_simai::geometry::d_button_pos;
+
+    let out = parse_chart(
+        "(120){4}\n2dw6d[4:1],,\nE\n",
+        ParseOptions {
+            enable_alpha: true,
+            ..Default::default()
+        },
+    );
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    let wifi = out
+        .chart
+        .notes
+        .iter()
+        .find(|n| n.raw == "2dw6d[4:1]")
+        .expect("应解析出 Alpha D 区 Wifi");
+    let paths = sample_slide_track(&wifi.slides[0]);
+    assert_eq!(paths.len(), 3);
+
+    let expected_start = d_button_pos(2);
+    let expected_ends = [d_button_pos(6), d_button_pos(5), d_button_pos(7)];
+    for (path, expected_end) in paths.iter().zip(expected_ends) {
+        let (start, _) = path.sample(0.0);
+        let (end, _) = path.sample(1.0);
+        assert!(
+            start.dist(expected_start) < 1e-6,
+            "起点应为 2d: got={start:?}, expected={expected_start:?}"
+        );
+        assert!(
+            end.dist(expected_end) < 1e-6,
+            "终点应保留 D 键坐标: got={end:?}, expected={expected_end:?}"
+        );
+    }
+}
