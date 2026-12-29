@@ -18,11 +18,15 @@ fi
 
 export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-} $EXTRA_FLAGS"
 
+# 根 Cargo.toml 保持 strip = true 剥离所有原生 release 符号；
+# wasm32 编译期临时保留 target_features 供 wasm-bindgen / wasm-opt 读取，
+# 调试信息仍被剥离，name / producers 段由下方 wasm-bindgen 与 wasm-opt 彻底清零。
 cargo build \
   --manifest-path "$ROOT/Cargo.toml" \
   -p mapperdx-web-editor \
   --target wasm32-unknown-unknown \
   --release \
+  --config 'profile.release.opt-level="z"' \
   --config 'profile.release.strip="debuginfo"'
 
 rm -rf "$DIST"
@@ -31,8 +35,15 @@ mkdir -p "$DIST"
 wasm-bindgen \
   --target web \
   --no-typescript \
+  --remove-name-section \
+  --remove-producers-section \
   --out-dir "$DIST" \
   "$ROOT/target/wasm32-unknown-unknown/release/mapperdx_web_editor.wasm"
+
+if command -v wasm-opt >/dev/null 2>&1; then
+  wasm-opt -Oz --strip-debug --strip-producers \
+    "$DIST/mapperdx_web_editor_bg.wasm" -o "$DIST/mapperdx_web_editor_bg.wasm"
+fi
 
 # 按 nsh-platform-web 约定适配 wasm-bindgen glue（导出 __nsh_imports / __nsh_finalize，剥离外部模块 bare import）
 python3 - "$DIST/mapperdx_web_editor.js" <<'PY'

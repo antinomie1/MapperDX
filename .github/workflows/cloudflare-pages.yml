@@ -1,0 +1,163 @@
+name: Deploy Web Editor to Cloudflare Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "crates/**"
+      - "assets/**"
+      - "examples/web-editor/**"
+      - ".github/workflows/cloudflare-pages.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: cloudflare-pages
+  cancel-in-progress: true
+
+env:
+  BINARYEN_VERSION: version_134.a
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web-editor-cf
+
+      - name: Resolve wasm-bindgen version
+        id: wasm_bindgen
+        run: |
+          version="$(cargo metadata --format-version 1 --filter-platform wasm32-unknown-unknown \
+            | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "wasm-bindgen"))')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: bindgen_cache
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ steps.wasm_bindgen.outputs.version }}
+
+      - name: Install wasm-bindgen-cli
+        if: steps.bindgen_cache.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-bindgen-cli --version "${{ steps.wasm_bindgen.outputs.version }}"
+
+      - uses: actions/cache@v4
+        id: binaryen_cache
+        with:
+          path: ~/.local/binaryen
+          key: binaryen-${{ runner.os }}-${{ env.BINARYEN_VERSION }}
+
+      - name: Install binaryen (wasm-opt)
+        if: steps.binaryen_cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/binaryen"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz" \
+            | tar -xz --strip-components=1 -C "$HOME/.local/binaryen"
+
+      - name: Add wasm-opt to PATH
+        run: echo "$HOME/.local/binaryen/bin" >> "$GITHUB_PATH"
+
+      - name: Build and optimize web editor
+        run: bash examples/web-editor/build.sh
+
+      - name: Assemble Cloudflare Pages site
+        run: |
+          rm -rf site
+          mkdir -p site/examples/web-editor
+          cp examples/web-editor/index.html examples/web-editor/host.js site/examples/web-editor/
+          cp -r examples/web-editor/dist site/examples/web-editor/dist
+          cp -r assets site/assets
+
+          # 为 .wasm 附加内容哈希并注入 preload，配合 immutable 强缓存与流式编译
+          WASM_HASH="$(sha256sum site/examples/web-editor/dist/mapperdx_web_editor_bg.wasm | cut -c1-8)"
+          mv site/examples/web-editor/dist/mapperdx_web_editor_bg.wasm \
+            "site/examples/web-editor/dist/mapperdx_web_editor_bg.${WASM_HASH}.wasm"
+
+          python3 - "$WASM_HASH" <<'PY'
+          import pathlib, sys
+          h = sys.argv[1]
+          host = pathlib.Path("site/examples/web-editor/host.js")
+          host_src = host.read_text(encoding="utf-8")
+          target = "./dist/mapperdx_web_editor_bg.wasm"
+          assert target in host_src, f"未在 host.js 找到 {target}"
+          host.write_text(host_src.replace(target, f"./dist/mapperdx_web_editor_bg.{h}.wasm", 1), encoding="utf-8")
+          idx = pathlib.Path("site/examples/web-editor/index.html")
+          src = idx.read_text(encoding="utf-8")
+          preload = f'  <link rel="preload" as="fetch" href="./dist/mapperdx_web_editor_bg.{h}.wasm" crossorigin />\n'
+          assert "</head>" in src and 'src="./host.js"' in src, "index.html 模板结构不符合预期"
+          src = src.replace("</head>", preload + "</head>", 1)
+          src = src.replace('src="./host.js"', f'src="./host.js?v={h}"', 1)
+          idx.write_text(src, encoding="utf-8")
+          PY
+
+          cat > site/_headers <<'HEADERS'
+          /examples/web-editor/dist/*.wasm
+            Content-Type: application/wasm
+            Cache-Control: public, max-age=31536000, immutable
+
+          /examples/web-editor/dist/*.js
+            Cache-Control: public, max-age=0, must-revalidate
+
+          /examples/web-editor/dist/browser/*
+            Cache-Control: public, max-age=604800
+
+          /assets/*
+            Cache-Control: public, max-age=2592000
+
+          /examples/web-editor/index.html
+            Cache-Control: public, max-age=0, must-revalidate
+
+          /examples/web-editor/host.js
+            Cache-Control: public, max-age=0, must-revalidate
+
+          /index.html
+            Cache-Control: public, max-age=0, must-revalidate
+          HEADERS
+
+          cat > site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="zh-CN">
+          <head>
+            <meta charset="utf-8" />
+            <meta http-equiv="refresh" content="0; url=./examples/web-editor/" />
+            <title>MapperDX Web Editor</title>
+          </head>
+          <body>
+            <a href="./examples/web-editor/">MapperDX Web Editor</a>
+          </body>
+          </html>
+          HTML
+
+          ls -lh site/examples/web-editor/dist/
+
+      - name: Check Cloudflare secrets
+        id: cf_check
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::未检测到 CLOUDFLARE_API_TOKEN 或 CLOUDFLARE_ACCOUNT_ID Secret，跳过 Cloudflare Pages 上传步骤。补齐后重新运行此工作流即可自动部署。"
+          fi
+
+      - name: Deploy to Cloudflare Pages
+        if: steps.cf_check.outputs.ready == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy site --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT || 'mapperdx-editor' }} --branch=main
