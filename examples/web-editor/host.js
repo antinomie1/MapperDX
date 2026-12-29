@@ -39,6 +39,8 @@ let coverFileName = null;
 // Web Audio API 播放、响度归一化与波形提取
 const SFX_TARGET_K_RMS = 10 ** (-13.5 / 20);
 const SFX_LOOKAHEAD_SEC = 0.045;
+const SFX_BG_LOOKAHEAD_SEC = 1.5;
+const BG_SCHEDULER_INTERVAL_MS = 200;
 let audioCtx = null;
 let audioBuffer = null;
 let audioSource = null;
@@ -51,6 +53,8 @@ let clockBaseSong = 0;
 let sfxEvents = [];
 let nextSfxIdx = 0;
 let sfxDecodePromise = null;
+let bgSchedulerTimer = null;
+let mediaLoadEpoch = 0;
 const sfxRawMap = new Map();
 const sfxBufferMap = new Map();
 const sfxNormGainMap = new Map();
@@ -221,10 +225,28 @@ async function decodeSfxBuffers() {
   return sfxDecodePromise;
 }
 
-function flushSfxUpTo(sec) {
+function activeSfxLookahead() {
+  return document.hidden ? SFX_BG_LOOKAHEAD_SEC : SFX_LOOKAHEAD_SEC;
+}
+
+function syncBgScheduler() {
+  if (isPlaying && document.hidden) {
+    if (bgSchedulerTimer === null) {
+      bgSchedulerTimer = setInterval(() => advancePlayback(false), BG_SCHEDULER_INTERVAL_MS);
+    }
+  } else if (bgSchedulerTimer !== null) {
+    clearInterval(bgSchedulerTimer);
+    bgSchedulerTimer = null;
+  }
+}
+
+function flushSfxUpTo(sec, lookaheadSec = activeSfxLookahead()) {
   if (muted || sfxVolume <= 0.01 || !audioCtx || !sfxBusGain || sfxBufferMap.size === 0) return;
   const rate = Math.max(0.25, playbackRate);
-  const horizon = sec + SFX_LOOKAHEAD_SEC * rate;
+  let horizon = Math.min(durationSec, sec + lookaheadSec * rate);
+  if (loopRange && loopRange[1] > loopRange[0] + 0.05 && sec < loopRange[1]) {
+    horizon = Math.min(horizon, loopRange[1]);
+  }
   const nowAudio = audioCtx.currentTime;
   while (nextSfxIdx < sfxEvents.length && sfxEvents[nextSfxIdx][0] <= horizon) {
     const [evSec, kind, gainVal] = sfxEvents[nextSfxIdx++];
@@ -256,7 +278,9 @@ function startWebAudioClock() {
   syncSfxCursor(playheadSec);
   if (!muted && sfxVolume > 0.01) {
     ensureAudioCtx();
-    void decodeSfxBuffers();
+    void decodeSfxBuffers()?.then(() => {
+      if (isPlaying) flushSfxUpTo(currentSongTime(), activeSfxLookahead());
+    });
   }
   if (audioBuffer) {
     const ctx = ensureAudioCtx();
@@ -277,6 +301,8 @@ function startWebAudioClock() {
     clockBaseWall = performance.now();
     clockBaseSong = playheadSec;
   }
+  flushSfxUpTo(playheadSec, activeSfxLookahead());
+  syncBgScheduler();
 }
 
 function computeWaveformPeaks(buffer, maxBuckets = 1600) {
@@ -386,22 +412,45 @@ function pickLocalFiles({ accept = "", directory = false } = {}) {
   });
 }
 
-async function loadFilesBatch(entries) {
+function clearJsMediaState() {
+  stopAudioNode();
+  audioBuffer = null;
+  bgmFileBytes = null;
+  bgmFileName = null;
+  coverFileBytes = null;
+  coverFileName = null;
+}
+
+function resetPlaybackState() {
+  stopAudioNode();
+  isPlaying = false;
+  playheadSec = 0;
+  loopRange = null;
+  syncBgScheduler();
+}
+
+async function loadFilesBatch(entries, { isFolder = false } = {}) {
   if (!entries || entries.length === 0) return;
 
-  const normalized = entries.map(({ relPath, file }) => {
-    const clean = (relPath || file.name).replace(/\\/g, "/").replace(/^\/+/, "");
-    return { clean, base: file.name.toLowerCase(), file };
-  });
+  const epoch = ++mediaLoadEpoch;
+  const normalized = entries
+    .map(({ relPath, file }) => {
+      const clean = (relPath || file.name).replace(/\\/g, "/").replace(/^\/+/, "");
+      return { clean, base: file.name.toLowerCase(), file };
+    })
+    .filter((x) => !x.base.startsWith(".") && !x.clean.includes("__MACOSX/"));
+  if (normalized.length === 0) return;
+
   const firstSeg = normalized[0]?.clean.split("/")[0];
   const hasCommonRoot =
     normalized.length > 1 &&
-    firstSeg &&
+    Boolean(firstSeg) &&
     normalized.every((x) => x.clean.startsWith(`${firstSeg}/`));
   const items = normalized.map((x) => ({
     ...x,
     rel: hasCommonRoot ? x.clean.slice(firstSeg.length + 1) : x.clean,
   }));
+  const replaceAll = isFolder || hasCommonRoot;
 
   const chartItem =
     items.find((x) => x.base === "maidata.txt") ||
@@ -436,29 +485,37 @@ async function loadFilesBatch(entries) {
   );
 
   if (chartItem) {
-    stopAudioNode();
-    isPlaying = false;
-    playheadSec = 0;
-    if (items.length > 1) {
-      audioBuffer = null;
-      bgmFileBytes = null;
-      bgmFileName = null;
-      coverFileBytes = null;
-      coverFileName = null;
-      glue.web_editor_clear_cover();
-      glue.web_editor_clear_custom_images();
+    resetPlaybackState();
+    if (replaceAll) {
+      clearJsMediaState();
     }
     const text = await chartItem.file.text();
+    if (epoch !== mediaLoadEpoch) return;
     const initPayload = JSON.parse(
-      glue.web_editor_rpc("web.loadMaidata", JSON.stringify({ name: chartItem.file.name, text })),
+      glue.web_editor_rpc(
+        "web.loadMaidata",
+        JSON.stringify({ name: chartItem.file.name, text, resetMedia: replaceAll }),
+      ),
     );
-    durationSec = Math.max(initPayload.snapshot?.durationSec || 4, audioBuffer ? audioBuffer.duration : 4);
+    durationSec = initPayload.snapshot?.durationSec || 4;
     refreshSfxEvents();
     nshPlayer?.hostEvent("chart.reloaded", initPayload);
+  } else if (replaceAll) {
+    // 拖入/选择了不包含谱面的新素材文件夹：清空旧音频、封面与自定义贴图
+    resetPlaybackState();
+    clearJsMediaState();
+    glue.web_editor_clear_custom_images();
+    const meta = JSON.parse(
+      glue.web_editor_rpc("web.setMediaMeta", JSON.stringify({ clearBgm: true, clearCover: true })),
+    );
+    durationSec = meta.durationSec || 4;
+    nshPlayer?.hostEvent("cover.ready", { coverPath: null });
+    nshPlayer?.hostEvent("audio.ready", { bgmPath: null, waveform: null, durationSec });
   }
 
   if (coverItem) {
     const bytes = new Uint8Array(await coverItem.file.arrayBuffer());
+    if (epoch !== mediaLoadEpoch) return;
     coverFileBytes = bytes;
     coverFileName = coverItem.file.name;
     glue.web_editor_set_cover(bytes);
@@ -468,15 +525,33 @@ async function loadFilesBatch(entries) {
 
   for (const img of extraImages) {
     const bytes = new Uint8Array(await img.file.arrayBuffer());
+    if (epoch !== mediaLoadEpoch) return;
     glue.web_editor_register_custom_image(img.rel, bytes);
   }
 
   if (audioItem) {
     const raw = await audioItem.file.arrayBuffer();
-    bgmFileBytes = new Uint8Array(raw.slice(0));
-    bgmFileName = audioItem.file.name;
+    if (epoch !== mediaLoadEpoch) return;
     const ctx = ensureAudioCtx();
-    audioBuffer = await ctx.decodeAudioData(raw);
+    let decoded;
+    try {
+      decoded = await ctx.decodeAudioData(raw.slice(0));
+    } catch (err) {
+      console.error("[MapperDX Web Audio decode failed]", audioItem.file.name, err);
+      nshPlayer?.hostEvent("log.push", {
+        id: Date.now(),
+        level: "error",
+        tag: "AUDIO",
+        message: `音频解码失败：${audioItem.file.name}`,
+      });
+      return;
+    }
+    if (epoch !== mediaLoadEpoch) return;
+    const wasPlaying = isPlaying;
+    stopAudioNode();
+    bgmFileBytes = new Uint8Array(raw);
+    bgmFileName = audioItem.file.name;
+    audioBuffer = decoded;
     const waveform = computeWaveformPeaks(audioBuffer);
     const meta = JSON.parse(
       glue.web_editor_rpc(
@@ -484,12 +559,16 @@ async function loadFilesBatch(entries) {
         JSON.stringify({ bgmName: audioItem.file.name, audioDurationSec: audioBuffer.duration }),
       ),
     );
-    durationSec = Math.max(meta.durationSec || 4, audioBuffer.duration);
+    durationSec = meta.durationSec || audioBuffer.duration || 4;
     nshPlayer?.hostEvent("audio.ready", {
       bgmPath: audioItem.file.name,
       waveform,
       durationSec,
     });
+    if (wasPlaying) {
+      playheadSec = Math.min(playheadSec, durationSec);
+      startWebAudioClock();
+    }
   }
 }
 
@@ -565,7 +644,7 @@ async function handleHostCall(method, args = {}) {
     }
     case "web.pickAndOpenFolder": {
       const files = await pickLocalFiles({ directory: true });
-      await loadFilesBatch(files);
+      await loadFilesBatch(files, { isFolder: true });
       return { ok: true };
     }
     case "web.saveChart": {
@@ -655,14 +734,19 @@ async function handleHostCall(method, args = {}) {
       const res = JSON.parse(glue.web_editor_rpc(method, JSON.stringify(args)));
       isPlaying = Boolean(res.isPlaying);
       playheadSec = Number(res.playheadSec || 0);
-      if (isPlaying) startWebAudioClock();
-      else stopAudioNode();
+      if (isPlaying) {
+        startWebAudioClock();
+      } else {
+        stopAudioNode();
+        syncBgScheduler();
+      }
       return res;
     }
     case "playback.stop": {
       stopAudioNode();
       isPlaying = false;
       playheadSec = 0;
+      syncBgScheduler();
       return JSON.parse(glue.web_editor_rpc(method, "{}"));
     }
     case "playback.seek":
@@ -679,23 +763,18 @@ async function handleHostCall(method, args = {}) {
     }
     default: {
       const res = JSON.parse(glue.web_editor_rpc(method, JSON.stringify(args)));
-      if (method.startsWith("chart.") || method === "file.new" || method === "meta.update") {
-        if (typeof res?.durationSec === "number") durationSec = Math.max(durationSec, res.durationSec);
-        if (typeof res?.snapshot?.durationSec === "number") {
-          durationSec = Math.max(res.snapshot.durationSec, audioBuffer ? audioBuffer.duration : 4);
+      if (method === "file.new") {
+        resetPlaybackState();
+        clearJsMediaState();
+        durationSec = res?.snapshot?.durationSec || 4;
+        refreshSfxEvents();
+      } else if (method.startsWith("chart.") || method === "meta.update") {
+        if (typeof res?.durationSec === "number") {
+          durationSec = res.durationSec;
+        } else if (typeof res?.snapshot?.durationSec === "number") {
+          durationSec = res.snapshot.durationSec;
         }
         refreshSfxEvents();
-      }
-      if (method === "file.new") {
-        stopAudioNode();
-        isPlaying = false;
-        playheadSec = 0;
-        audioBuffer = null;
-        bgmFileBytes = null;
-        bgmFileName = null;
-        coverFileBytes = null;
-        coverFileName = null;
-        loopRange = null;
       }
       return res;
     }
@@ -703,34 +782,44 @@ async function handleHostCall(method, args = {}) {
 }
 
 let lastTickEmit = 0;
-function playbackLoop(now) {
-  if (isPlaying) {
-    let sec = currentSongTime();
-    if (loopRange && loopRange[1] > loopRange[0] + 0.05 && sec >= loopRange[1]) {
-      playheadSec = loopRange[0];
-      startWebAudioClock();
-      sec = playheadSec;
-    } else if (sec >= durationSec) {
-      stopAudioNode();
-      isPlaying = false;
-      playheadSec = durationSec;
-      glue.web_editor_set_clock(playheadSec, false);
-      nshPlayer?.hostEvent("playback.tick", { playheadSec, isPlaying: false, durationSec });
-    } else {
-      playheadSec = sec;
-      flushSfxUpTo(sec);
-      glue.web_editor_set_clock(sec, true);
-      if (now - lastTickEmit >= 33) {
-        lastTickEmit = now;
-        nshPlayer?.hostEvent("playback.tick", { playheadSec: sec, isPlaying: true, durationSec });
-      }
+function advancePlayback(emitUi, now = performance.now()) {
+  if (!isPlaying) return;
+  let sec = currentSongTime();
+  if (loopRange && loopRange[1] > loopRange[0] + 0.05 && sec >= loopRange[1]) {
+    playheadSec = loopRange[0];
+    startWebAudioClock();
+    sec = playheadSec;
+    if (emitUi) {
+      lastTickEmit = now;
+      nshPlayer?.hostEvent("playback.tick", { playheadSec: sec, isPlaying: true, durationSec });
+    }
+  } else if (sec >= durationSec) {
+    stopAudioNode();
+    isPlaying = false;
+    playheadSec = durationSec;
+    syncBgScheduler();
+    glue.web_editor_set_clock(playheadSec, false);
+    nshPlayer?.hostEvent("playback.tick", { playheadSec, isPlaying: false, durationSec });
+  } else {
+    playheadSec = sec;
+    flushSfxUpTo(sec, activeSfxLookahead());
+    glue.web_editor_set_clock(sec, true);
+    if (emitUi && now - lastTickEmit >= 33) {
+      lastTickEmit = now;
+      nshPlayer?.hostEvent("playback.tick", { playheadSec: sec, isPlaying: true, durationSec });
     }
   }
-  if (webCanvasPlayer) {
-    try {
-      webCanvasPlayer.render_if_needed();
-    } catch (err) {
-      console.error("[MapperDX Web Canvas]", err);
+}
+
+function playbackLoop(now) {
+  if (!document.hidden) {
+    advancePlayback(true, now);
+    if (webCanvasPlayer) {
+      try {
+        webCanvasPlayer.render_if_needed();
+      } catch (err) {
+        console.error("[MapperDX Web Canvas]", err);
+      }
     }
   }
   requestAnimationFrame(playbackLoop);
@@ -827,6 +916,16 @@ async function boot() {
     });
 
     bootStatus.classList.add("hidden");
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        // 切到后台前立即按长窗口排好打击音，并启动定时器兜底
+        advancePlayback(false);
+        syncBgScheduler();
+      } else {
+        syncBgScheduler();
+        advancePlayback(true);
+      }
+    });
     requestAnimationFrame(playbackLoop);
 
     // 全局支持拖入谱面文件夹 / 谱面 / 音频 / 封面
@@ -834,7 +933,10 @@ async function boot() {
     window.addEventListener("drop", async (e) => {
       e.preventDefault();
       const entries = await collectDroppedFiles(e.dataTransfer);
-      await loadFilesBatch(entries);
+      const hasDir = Array.from(e.dataTransfer?.items || []).some(
+        (it) => it.webkitGetAsEntry?.()?.isDirectory,
+      );
+      await loadFilesBatch(entries, { isFolder: hasDir });
     });
   } catch (err) {
     bootText.textContent = "MapperDX Web 编辑器初始化失败";

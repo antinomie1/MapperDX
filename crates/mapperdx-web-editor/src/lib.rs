@@ -356,7 +356,6 @@ impl WebCanvasPlayer {
     /// 仅当播放中或画面脏标记非零时执行渲染，闲置零 GPU 消耗。
     pub fn render_if_needed(&mut self) -> Result<(), JsValue> {
         let (
-            should_draw,
             prepared,
             cfg,
             muri,
@@ -386,7 +385,6 @@ impl WebCanvasPlayer {
                 None
             };
             (
-                true,
                 Arc::clone(&st.prepared),
                 st.player_config.clone(),
                 st.muri_report.clone(),
@@ -398,9 +396,6 @@ impl WebCanvasPlayer {
                 st.playhead_sec,
             )
         };
-        if !should_draw {
-            return Ok(());
-        }
 
         if atlas_rev != self.uploaded_atlas_rev {
             self.renderer.set_atlas(&self.device, &self.queue, atlas);
@@ -912,6 +907,18 @@ impl WebEditorState {
         }
     }
 
+    fn reset_media_state(&mut self) {
+        self.bgm_name = None;
+        self.cover_name = None;
+        self.audio_duration_sec = 0.0;
+        self.duration_sec = self.prepared.chart.duration_sec.max(4.0);
+        let mut sh = self.render_shared.lock();
+        sh.bg_image = None;
+        sh.custom_images.clear();
+        sh.custom_rev += 1;
+        sh.wake();
+    }
+
     fn init_payload(&self) -> Value {
         json!({
             "settings": self.settings,
@@ -1197,18 +1204,13 @@ impl WebEditorState {
                 self.active_difficulty = Difficulty::Master;
                 self.chart_text.clear();
                 self.maidata_name = None;
-                self.bgm_name = None;
-                self.cover_name = None;
-                self.audio_duration_sec = 0.0;
                 self.dirty = false;
                 self.is_playing = false;
                 self.playhead_sec = 0.0;
                 self.loop_range = None;
+                self.reset_media_state();
                 {
                     let mut sh = self.render_shared.lock();
-                    sh.bg_image = None;
-                    sh.custom_images.clear();
-                    sh.custom_rev += 1;
                     sh.is_playing = false;
                     sh.playhead_sec = 0.0;
                     sh.wake();
@@ -1222,6 +1224,10 @@ impl WebEditorState {
                     .and_then(Value::as_str)
                     .unwrap_or("maidata.txt");
                 let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                let reset_media = args
+                    .get("resetMedia")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 self.document = MaidataDocument::parse(text);
                 self.active_difficulty = self.document.first_non_empty_difficulty();
                 self.chart_text = self.document.slot(self.active_difficulty).chart_text.clone();
@@ -1230,11 +1236,24 @@ impl WebEditorState {
                 self.is_playing = false;
                 self.playhead_sec = 0.0;
                 self.loop_range = None;
+                if reset_media {
+                    self.reset_media_state();
+                }
+                {
+                    let mut sh = self.render_shared.lock();
+                    sh.is_playing = false;
+                    sh.playhead_sec = 0.0;
+                    sh.wake();
+                }
                 self.rebuild_chart(self.auto_muri);
                 self.push_log("info", "FILE", format!("已加载谱面 {name}"));
                 self.init_payload()
             }
             "web.setMediaMeta" => {
+                if args.get("clearBgm").and_then(Value::as_bool).unwrap_or(false) {
+                    self.bgm_name = None;
+                    self.audio_duration_sec = 0.0;
+                }
                 if let Some(name) = args.get("bgmName").and_then(Value::as_str) {
                     self.bgm_name = Some(name.to_owned());
                 }
@@ -1242,11 +1261,26 @@ impl WebEditorState {
                     && dur > 0.1
                 {
                     self.audio_duration_sec = dur;
-                    self.duration_sec = self.duration_sec.max(dur);
+                }
+                if args
+                    .get("clearCover")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    self.cover_name = None;
+                    let mut sh = self.render_shared.lock();
+                    sh.bg_image = None;
+                    sh.wake();
                 }
                 if let Some(name) = args.get("coverName").and_then(Value::as_str) {
                     self.cover_name = Some(name.to_owned());
                 }
+                self.duration_sec = self
+                    .prepared
+                    .chart
+                    .duration_sec
+                    .max(self.audio_duration_sec)
+                    .max(4.0);
                 json!({ "durationSec": self.duration_sec })
             }
             "web.markSaved" => {
@@ -1379,14 +1413,6 @@ pub fn web_editor_set_cover(bytes: &[u8]) -> Result<(), JsValue> {
     sh.bg_image = Some((id, bg));
     sh.wake();
     Ok(())
-}
-
-#[wasm_bindgen]
-pub fn web_editor_clear_cover() {
-    let st = global_state().lock();
-    let mut sh = st.render_shared.lock();
-    sh.bg_image = None;
-    sh.wake();
 }
 
 #[wasm_bindgen]
