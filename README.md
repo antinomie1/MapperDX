@@ -51,6 +51,8 @@ bash examples/web-editor/build.sh
 python3 -m http.server 8080  # 访问 http://localhost:8080/examples/web-editor/
 ```
 
+推送到 `main` 后 GitHub Actions 会自动部署网页编辑器到 GitHub Pages：<https://antinomie1.github.io/MapperDX/examples/web-editor/>。
+
 ## 许可证与版权声明
 
 Copyright (C) 2026 antinomie1.

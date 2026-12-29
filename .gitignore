@@ -9,6 +9,7 @@ Cargo.lock
 *.wav
 *.ogg
 *.mp3
+!assets/SFX/*.wav
 *.log
 .DS_Store
 Thumbs.db

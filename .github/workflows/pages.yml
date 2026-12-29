@@ -1,0 +1,94 @@
+name: Deploy Web Editor to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "crates/**"
+      - "assets/**"
+      - "examples/web-editor/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web-editor
+
+      - name: Resolve wasm-bindgen version
+        id: wasm_bindgen
+        run: |
+          version="$(cargo metadata --format-version 1 --filter-platform wasm32-unknown-unknown \
+            | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "wasm-bindgen"))')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: bindgen_cache
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-${{ runner.os }}-${{ steps.wasm_bindgen.outputs.version }}
+
+      - name: Install wasm-bindgen-cli
+        if: steps.bindgen_cache.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-bindgen-cli --version "${{ steps.wasm_bindgen.outputs.version }}"
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Build web editor
+        run: bash examples/web-editor/build.sh
+
+      - name: Assemble Pages site
+        run: |
+          rm -rf site
+          mkdir -p site/examples/web-editor
+          cp examples/web-editor/index.html examples/web-editor/host.js site/examples/web-editor/
+          cp -r examples/web-editor/dist site/examples/web-editor/dist
+          cp -r assets site/assets
+          touch site/.nojekyll
+          cat > site/index.html <<'HTML'
+          <!doctype html>
+          <html lang="zh-CN">
+          <head>
+            <meta charset="utf-8" />
+            <meta http-equiv="refresh" content="0; url=./examples/web-editor/" />
+            <title>MapperDX Web Editor</title>
+          </head>
+          <body>
+            <a href="./examples/web-editor/">MapperDX Web Editor</a>
+          </body>
+          </html>
+          HTML
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
