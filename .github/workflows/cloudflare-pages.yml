@@ -74,25 +74,30 @@ jobs:
       - name: Assemble Cloudflare Pages site
         run: |
           rm -rf site
-          mkdir -p site/examples/web-editor
-          cp examples/web-editor/index.html examples/web-editor/host.js site/examples/web-editor/
-          cp -r examples/web-editor/dist site/examples/web-editor/dist
+          mkdir -p site
+          cp examples/web-editor/index.html examples/web-editor/host.js site/
+          cp -r examples/web-editor/dist site/dist
           cp -r assets site/assets
 
-          # 为 .wasm 附加内容哈希并注入 preload，配合 immutable 强缓存与流式编译
-          WASM_HASH="$(sha256sum site/examples/web-editor/dist/mapperdx_web_editor_bg.wasm | cut -c1-8)"
-          mv site/examples/web-editor/dist/mapperdx_web_editor_bg.wasm \
-            "site/examples/web-editor/dist/mapperdx_web_editor_bg.${WASM_HASH}.wasm"
+          # 直接托管在根路径 /，将资源前缀调整为 ./assets，并为 .wasm 附加内容哈希与 preload
+          WASM_HASH="$(sha256sum site/dist/mapperdx_web_editor_bg.wasm | cut -c1-8)"
+          mv site/dist/mapperdx_web_editor_bg.wasm \
+            "site/dist/mapperdx_web_editor_bg.${WASM_HASH}.wasm"
 
           python3 - "$WASM_HASH" <<'PY'
           import pathlib, sys
           h = sys.argv[1]
-          host = pathlib.Path("site/examples/web-editor/host.js")
+          host = pathlib.Path("site/host.js")
           host_src = host.read_text(encoding="utf-8")
-          target = "./dist/mapperdx_web_editor_bg.wasm"
-          assert target in host_src, f"未在 host.js 找到 {target}"
-          host.write_text(host_src.replace(target, f"./dist/mapperdx_web_editor_bg.{h}.wasm", 1), encoding="utf-8")
-          idx = pathlib.Path("site/examples/web-editor/index.html")
+          assets_target = 'const ASSETS_BASE = "../../assets";'
+          wasm_target = "./dist/mapperdx_web_editor_bg.wasm"
+          assert assets_target in host_src, f"未在 host.js 找到 {assets_target}"
+          assert wasm_target in host_src, f"未在 host.js 找到 {wasm_target}"
+          host_src = host_src.replace(assets_target, 'const ASSETS_BASE = "./assets";', 1)
+          host_src = host_src.replace(wasm_target, f"./dist/mapperdx_web_editor_bg.{h}.wasm", 1)
+          host.write_text(host_src, encoding="utf-8")
+
+          idx = pathlib.Path("site/index.html")
           src = idx.read_text(encoding="utf-8")
           preload = f'  <link rel="preload" as="fetch" href="./dist/mapperdx_web_editor_bg.{h}.wasm" crossorigin />\n'
           assert "</head>" in src and 'src="./host.js"' in src, "index.html 模板结构不符合预期"
@@ -102,44 +107,30 @@ jobs:
           PY
 
           cat > site/_headers <<'HEADERS'
-          /examples/web-editor/dist/*.wasm
+          /dist/*.wasm
             Content-Type: application/wasm
             Cache-Control: public, max-age=31536000, immutable
 
-          /examples/web-editor/dist/*.js
+          /dist/*.js
             Cache-Control: public, max-age=0, must-revalidate
 
-          /examples/web-editor/dist/browser/*
+          /dist/browser/*
             Cache-Control: public, max-age=604800
 
           /assets/*
             Cache-Control: public, max-age=2592000
 
-          /examples/web-editor/index.html
-            Cache-Control: public, max-age=0, must-revalidate
-
-          /examples/web-editor/host.js
+          /
             Cache-Control: public, max-age=0, must-revalidate
 
           /index.html
             Cache-Control: public, max-age=0, must-revalidate
+
+          /host.js
+            Cache-Control: public, max-age=0, must-revalidate
           HEADERS
 
-          cat > site/index.html <<'HTML'
-          <!doctype html>
-          <html lang="zh-CN">
-          <head>
-            <meta charset="utf-8" />
-            <meta http-equiv="refresh" content="0; url=./examples/web-editor/" />
-            <title>MapperDX Web Editor</title>
-          </head>
-          <body>
-            <a href="./examples/web-editor/">MapperDX Web Editor</a>
-          </body>
-          </html>
-          HTML
-
-          ls -lh site/examples/web-editor/dist/
+          ls -lh site/ site/dist/
 
       - name: Check Cloudflare secrets
         id: cf_check
