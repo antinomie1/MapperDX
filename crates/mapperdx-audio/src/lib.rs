@@ -12,5 +12,7 @@ pub mod waveform;
 
 pub use decode::{AudioError, AudioTrack, decode_audio_file, write_wav_stereo_16};
 pub use playback::{AudioClock, AudioEngine, AudioSettings};
-pub use sfx::{SfxBank, SfxEvent, SfxKind, build_sfx_events, mix_offline_pcm};
+pub use sfx::{
+    SfxBank, SfxEvent, SfxKind, build_sfx_events, measure_k_weighted_rms_stereo, mix_offline_pcm,
+};
 pub use waveform::{WaveformData, compute_waveform};

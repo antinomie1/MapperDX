@@ -12,6 +12,7 @@ pub mod document;
 pub mod geometry;
 pub mod model;
 pub mod parser;
+pub mod sfx;
 pub mod stats;
 pub mod transform;
 
@@ -24,6 +25,7 @@ pub use document::{ChartMediaPaths, Difficulty, MaidataDocument, discover_chart_
 pub use geometry::{PadId, Vec2, button_angle_rad, button_pos, pad_center, pad_radius};
 pub use model::*;
 pub use parser::{ParseOptions, ParseOutput, parse_chart};
+pub use sfx::{SfxEvent, SfxKind, build_sfx_events};
 pub use stats::{ChartStats, DensityBucket, compute_stats};
 pub use transform::{
     ChartBookmark, MirrorAxis, auto_complete_durations, cursor_to_time, extract_bookmarks,

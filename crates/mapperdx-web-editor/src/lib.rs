@@ -16,10 +16,10 @@ use mapperdx_player::{
 };
 use mapperdx_simai::{
     Chart, ChartBookmark, ChartStats, DiagnosticSeverity, Difficulty, MaidataDocument, MirrorAxis,
-    NoteKind, ParseOptions, auto_complete_durations, compute_stats, cursor_to_time,
-    extract_bookmarks, mirror_chart_text, normalize_chart_text, normalize_fullwidth, parse_chart,
-    reset_to_lane_one, rotate_chart_text, selection_beat_summary, strip_alpha_syntax,
-    time_to_cursor,
+    NoteKind, ParseOptions, auto_complete_durations, build_sfx_events, compute_stats,
+    cursor_to_time, extract_bookmarks, mirror_chart_text, normalize_chart_text,
+    normalize_fullwidth, parse_chart, reset_to_lane_one, rotate_chart_text,
+    selection_beat_summary, strip_alpha_syntax, time_to_cursor,
 };
 #[cfg(target_arch = "wasm32")]
 use nsh_base::editor::{
@@ -1262,69 +1262,10 @@ impl WebEditorState {
     }
 
     fn sfx_events_json(&self) -> String {
-        let mut events: Vec<(f64, &'static str, f32)> = Vec::new();
-        for note in &self.prepared.chart.notes {
-            if note.is_mine || note.is_fake {
-                continue;
-            }
-            match note.kind {
-                NoteKind::Tap => {
-                    events.push((note.time_sec, "answer", 0.72));
-                    let kind = if note.is_break {
-                        "break"
-                    } else if note.is_ex {
-                        "ex"
-                    } else {
-                        "tap"
-                    };
-                    events.push((note.time_sec, kind, 0.85));
-                }
-                NoteKind::Hold => {
-                    events.push((note.time_sec, "answer", 0.72));
-                    let kind = if note.is_break {
-                        "break"
-                    } else if note.is_ex {
-                        "ex"
-                    } else {
-                        "tap"
-                    };
-                    events.push((note.time_sec, kind, 0.82));
-                    if note.hold_sec > 0.05 {
-                        events.push((note.time_sec + note.hold_sec, "answer", 0.52));
-                    }
-                }
-                NoteKind::Touch | NoteKind::TouchHold => {
-                    events.push((note.time_sec, "touch", 0.82));
-                    if note.is_hanabi {
-                        events.push((note.time_sec, "hanabi", 0.80));
-                    }
-                }
-                NoteKind::Slide => {
-                    if !note.is_slide_no_head {
-                        events.push((note.time_sec, "answer", 0.72));
-                        let head = if note.is_break {
-                            "break"
-                        } else if note.is_ex {
-                            "ex"
-                        } else {
-                            "tap"
-                        };
-                        events.push((note.time_sec, head, 0.82));
-                    }
-                    for track in &note.slides {
-                        let slide_start = note.time_sec + track.wait_sec;
-                        let skind = if track.is_break {
-                            "break_slide"
-                        } else {
-                            "slide"
-                        };
-                        events.push((slide_start, skind, 0.76));
-                    }
-                }
-                NoteKind::NoiseZone => {}
-            }
-        }
-        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let events: Vec<(f64, &'static str, f32)> = build_sfx_events(&self.prepared.chart)
+            .into_iter()
+            .map(|ev| (ev.time_sec, ev.kind.web_key(), ev.gain))
+            .collect();
         serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_owned())
     }
 }

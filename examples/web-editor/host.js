@@ -36,26 +36,130 @@ let bgmFileName = null;
 let coverFileBytes = null;
 let coverFileName = null;
 
-// Web Audio API 播放与波形提取
+// Web Audio API 播放、响度归一化与波形提取
+const SFX_TARGET_K_RMS = 10 ** (-13.5 / 20);
+const SFX_LOOKAHEAD_SEC = 0.045;
 let audioCtx = null;
 let audioBuffer = null;
 let audioSource = null;
 let bgmGainNode = null;
+let sfxBusGain = null;
+let sfxLimiter = null;
+let masterLimiter = null;
 let clockBaseWall = 0;
 let clockBaseSong = 0;
 let sfxEvents = [];
 let nextSfxIdx = 0;
+let sfxDecodePromise = null;
 const sfxRawMap = new Map();
 const sfxBufferMap = new Map();
+const sfxNormGainMap = new Map();
+const activeSfxSources = new Set();
 const skinBundleCache = new Map();
 
+function computeSfxNormGain(buffer) {
+  const chCount = buffer.numberOfChannels;
+  const frames = buffer.length;
+  const sr = buffer.sampleRate;
+  if (chCount === 0 || frames === 0 || sr <= 0) return 1.0;
+
+  // ITU-R BS.1770-4 K 加权（高频搁架 + 高通）
+  const k1 = Math.tan((Math.PI * 1681.974450955533) / sr);
+  const vh = 10 ** (3.999843853973347 / 20);
+  const vb = vh ** 0.4996667741545416;
+  const q1 = 0.7071752369554196;
+  const a01 = 1 + k1 / q1 + k1 * k1;
+  const s1b0 = (vh + (vb * k1) / q1 + k1 * k1) / a01;
+  const s1b1 = (2 * (k1 * k1 - vh)) / a01;
+  const s1b2 = (vh - (vb * k1) / q1 + k1 * k1) / a01;
+  const s1a1 = (2 * (k1 * k1 - 1)) / a01;
+  const s1a2 = (1 - k1 / q1 + k1 * k1) / a01;
+
+  const k2 = Math.tan((Math.PI * 38.13547087602444) / sr);
+  const q2 = 0.5003270373238773;
+  const a02 = 1 + k2 / q2 + k2 * k2;
+  const s2b0 = 1 / a02;
+  const s2b1 = -2 / a02;
+  const s2b2 = 1 / a02;
+  const s2a1 = (2 * (k2 * k2 - 1)) / a02;
+  const s2a2 = (1 - k2 / q2 + k2 * k2) / a02;
+
+  const power = new Float64Array(frames);
+  let peak = 0;
+  for (let c = 0; c < chCount; c++) {
+    const data = buffer.getChannelData(c);
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    let hx1 = 0, hx2 = 0, hy1 = 0, hy2 = 0;
+    for (let i = 0; i < frames; i++) {
+      const x0 = data[i];
+      const ax = Math.abs(x0);
+      if (ax > peak) peak = ax;
+      const y0 = s1b0 * x0 + s1b1 * x1 + s1b2 * x2 - s1a1 * y1 - s1a2 * y2;
+      x2 = x1; x1 = x0; y2 = y1; y1 = y0;
+      const h0 = s2b0 * y0 + s2b1 * hx1 + s2b2 * hx2 - s2a1 * hy1 - s2a2 * hy2;
+      hx2 = hx1; hx1 = y0; hy2 = hy1; hy1 = h0;
+      power[i] += h0 * h0;
+    }
+  }
+  if (peak <= 1e-6) return 1.0;
+
+  const win = Math.max(1, Math.round(sr * 0.075));
+  let sum = 0;
+  let best = 0;
+  for (let i = 0; i < frames; i++) {
+    const p = power[i] / chCount;
+    sum += p;
+    if (i >= win) sum -= power[i - win] / chCount;
+    if (i + 1 >= win && sum > best) best = sum;
+  }
+  const mean = frames < win ? sum / frames : best / win;
+  const kRms = Math.sqrt(Math.max(0, mean));
+  if (kRms <= 1e-6) return 1.0;
+  return Math.min(Math.max(SFX_TARGET_K_RMS / kRms, 0.25), 2.0, 1.0 / peak);
+}
+
 function ensureAudioCtx() {
-  if (!audioCtx) audioCtx = new AudioContext();
+  if (!audioCtx) {
+    audioCtx = new AudioContext();
+    masterLimiter = audioCtx.createDynamicsCompressor();
+    masterLimiter.threshold.value = -2;
+    masterLimiter.knee.value = 4;
+    masterLimiter.ratio.value = 12;
+    masterLimiter.attack.value = 0.002;
+    masterLimiter.release.value = 0.06;
+    masterLimiter.connect(audioCtx.destination);
+
+    sfxLimiter = audioCtx.createDynamicsCompressor();
+    sfxLimiter.threshold.value = -6;
+    sfxLimiter.knee.value = 6;
+    sfxLimiter.ratio.value = 12;
+    sfxLimiter.attack.value = 0.002;
+    sfxLimiter.release.value = 0.08;
+    sfxLimiter.connect(masterLimiter);
+
+    sfxBusGain = audioCtx.createGain();
+    sfxBusGain.gain.value = muted ? 0 : sfxVolume;
+    sfxBusGain.connect(sfxLimiter);
+  }
   if (audioCtx.state === "suspended") void audioCtx.resume();
   return audioCtx;
 }
 
+function stopActiveSfxNodes() {
+  for (const src of activeSfxSources) {
+    try {
+      src.onended = null;
+      src.stop();
+      src.disconnect();
+    } catch {
+      // ignore
+    }
+  }
+  activeSfxSources.clear();
+}
+
 function stopAudioNode() {
+  stopActiveSfxNodes();
   if (audioSource) {
     try {
       audioSource.onended = null;
@@ -97,35 +201,53 @@ function refreshSfxEvents() {
 }
 
 async function decodeSfxBuffers() {
-  if (sfxBufferMap.size > 0 || sfxRawMap.size === 0) return;
+  if (sfxRawMap.size === 0 || sfxBufferMap.size === sfxRawMap.size) return;
+  if (sfxDecodePromise) return sfxDecodePromise;
   const ctx = ensureAudioCtx();
-  await Promise.all(
+  sfxDecodePromise = Promise.all(
     Array.from(sfxRawMap.entries()).map(async ([key, raw]) => {
+      if (sfxBufferMap.has(key)) return;
       try {
-        sfxBufferMap.set(key, await ctx.decodeAudioData(raw.slice(0)));
+        const decoded = await ctx.decodeAudioData(raw.slice(0));
+        sfxBufferMap.set(key, decoded);
+        sfxNormGainMap.set(key, computeSfxNormGain(decoded));
       } catch {
         // ignore
       }
     }),
-  );
+  ).finally(() => {
+    sfxDecodePromise = null;
+  });
+  return sfxDecodePromise;
 }
 
 function flushSfxUpTo(sec) {
-  if (muted || sfxVolume <= 0.01 || !audioCtx || sfxBufferMap.size === 0) return;
-  let fired = 0;
-  while (nextSfxIdx < sfxEvents.length && sfxEvents[nextSfxIdx][0] <= sec) {
+  if (muted || sfxVolume <= 0.01 || !audioCtx || !sfxBusGain || sfxBufferMap.size === 0) return;
+  const rate = Math.max(0.25, playbackRate);
+  const horizon = sec + SFX_LOOKAHEAD_SEC * rate;
+  const nowAudio = audioCtx.currentTime;
+  while (nextSfxIdx < sfxEvents.length && sfxEvents[nextSfxIdx][0] <= horizon) {
     const [evSec, kind, gainVal] = sfxEvents[nextSfxIdx++];
-    if (sec - evSec > 0.08 || fired >= 8) continue;
+    if (sec - evSec > 0.05) continue;
     const buf = sfxBufferMap.get(kind);
     if (!buf) continue;
     const src = audioCtx.createBufferSource();
     const gain = audioCtx.createGain();
     src.buffer = buf;
-    gain.gain.value = (gainVal ?? 0.8) * sfxVolume;
+    gain.gain.value = (gainVal ?? 0.85) * (sfxNormGainMap.get(kind) ?? 1.0);
     src.connect(gain);
-    gain.connect(audioCtx.destination);
-    src.start();
-    fired += 1;
+    gain.connect(sfxBusGain);
+    activeSfxSources.add(src);
+    src.onended = () => {
+      activeSfxSources.delete(src);
+      try {
+        gain.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+    const when = nowAudio + Math.max(0, (evSec - sec) / rate);
+    src.start(when);
   }
 }
 
@@ -144,7 +266,7 @@ function startWebAudioClock() {
     src.buffer = audioBuffer;
     src.playbackRate.value = playbackRate;
     src.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(masterLimiter || ctx.destination);
     const offset = Math.max(0, Math.min(audioBuffer.duration, playheadSec));
     clockBaseWall = ctx.currentTime;
     clockBaseSong = offset;
@@ -418,6 +540,9 @@ function applyAudioSettings(audioCfg) {
   }
   if (bgmGainNode) {
     bgmGainNode.gain.value = muted ? 0 : bgmVolume;
+  }
+  if (sfxBusGain) {
+    sfxBusGain.gain.value = muted ? 0 : sfxVolume;
   }
 }
 

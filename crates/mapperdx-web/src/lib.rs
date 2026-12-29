@@ -8,7 +8,7 @@ use mapperdx_player::{
     decode_rgba_image, evaluate_scene, register_hud_font_bytes,
 };
 use mapperdx_simai::{
-    Difficulty, MaidataDocument, NoteKind, ParseOptions, compute_stats, parse_chart,
+    Difficulty, MaidataDocument, ParseOptions, build_sfx_events, compute_stats, parse_chart,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -318,69 +318,10 @@ impl WebChartPlayer {
 
     /// 导出当前激活难度的打击音效时间表 JSON：`[[timeSec, kind, gain], ...]`。
     pub fn sfx_events_json(&self) -> String {
-        let mut events: Vec<(f64, &'static str, f32)> = Vec::new();
-        for note in &self.prepared.chart.notes {
-            if note.is_mine || note.is_fake {
-                continue;
-            }
-            match note.kind {
-                NoteKind::Tap => {
-                    events.push((note.time_sec, "answer", 0.72));
-                    let kind = if note.is_break {
-                        "break"
-                    } else if note.is_ex {
-                        "ex"
-                    } else {
-                        "tap"
-                    };
-                    events.push((note.time_sec, kind, 0.85));
-                }
-                NoteKind::Hold => {
-                    events.push((note.time_sec, "answer", 0.72));
-                    let kind = if note.is_break {
-                        "break"
-                    } else if note.is_ex {
-                        "ex"
-                    } else {
-                        "tap"
-                    };
-                    events.push((note.time_sec, kind, 0.82));
-                    if note.hold_sec > 0.05 {
-                        events.push((note.time_sec + note.hold_sec, "answer", 0.52));
-                    }
-                }
-                NoteKind::Touch | NoteKind::TouchHold => {
-                    events.push((note.time_sec, "touch", 0.82));
-                    if note.is_hanabi {
-                        events.push((note.time_sec, "hanabi", 0.80));
-                    }
-                }
-                NoteKind::Slide => {
-                    if !note.is_slide_no_head {
-                        events.push((note.time_sec, "answer", 0.72));
-                        let head = if note.is_break {
-                            "break"
-                        } else if note.is_ex {
-                            "ex"
-                        } else {
-                            "tap"
-                        };
-                        events.push((note.time_sec, head, 0.82));
-                    }
-                    for track in &note.slides {
-                        let slide_start = note.time_sec + track.wait_sec;
-                        let skind = if track.is_break {
-                            "break_slide"
-                        } else {
-                            "slide"
-                        };
-                        events.push((slide_start, skind, 0.76));
-                    }
-                }
-                NoteKind::NoiseZone => {}
-            }
-        }
-        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let events: Vec<(f64, &'static str, f32)> = build_sfx_events(&self.prepared.chart)
+            .into_iter()
+            .map(|ev| (ev.time_sec, ev.kind.web_key(), ev.gain))
+            .collect();
         serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_owned())
     }
 

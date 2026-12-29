@@ -1,61 +1,145 @@
-//! 真实街机打击音 WAV 加载（自动定位 `assets/SFX` 并支持用户目录覆盖）与高精度离线混音。
+//! 真实街机打击音 WAV 加载（自动定位 `assets/SFX` 并支持用户目录覆盖）、K 加权响度归一化与高精度离线混音。
 
+use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
-use mapperdx_simai::{Chart, NoteKind};
+pub use mapperdx_simai::sfx::{SfxEvent, SfxKind, build_sfx_events};
 
 use crate::decode::{AudioTrack, DEFAULT_SAMPLE_RATE, decode_audio_file};
 
-/// 打击音类别。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SfxKind {
-    Answer = 0,
-    Tap = 1,
-    Break = 2,
-    Ex = 3,
-    Slide = 4,
-    SlideBreak = 5,
-    Touch = 6,
-    Hanabi = 7,
-    Clock = 8,
+/// 目标 K 加权 75ms 瞬时响度（`-13.5 dBFS`），与网页端 `computeSfxNormGain` 保持一致。
+const SFX_TARGET_K_RMS: f64 = 0.211_348_903_983_664_65;
+const SFX_LOUDNESS_WINDOW_SEC: f64 = 0.075;
+const SFX_NORM_GAIN_MIN: f64 = 0.25;
+const SFX_NORM_GAIN_MAX: f64 = 2.0;
+
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
 }
 
-impl SfxKind {
-    pub const COUNT: usize = 9;
-    pub const ALL: [SfxKind; 9] = [
-        Self::Answer,
-        Self::Tap,
-        Self::Break,
-        Self::Ex,
-        Self::Slide,
-        Self::SlideBreak,
-        Self::Touch,
-        Self::Hanabi,
-        Self::Clock,
-    ];
-
-    /// 兼容常见街机音效包文件名。
-    pub fn file_candidates(self) -> &'static [&'static str] {
-        match self {
-            Self::Answer => &["answer.wav", "answer.ogg"],
-            Self::Tap => &["tap_perfect.wav", "tap.wav", "tap_perfect.ogg"],
-            Self::Break => &["break.wav", "break_tap.wav", "break.ogg"],
-            Self::Ex => &["tap_ex.wav", "ex.wav", "tap_ex.ogg"],
-            Self::Slide => &["slide.wav", "slide.ogg"],
-            Self::SlideBreak => &["break_slide.wav", "slide_break_slide.wav", "break.wav"],
-            Self::Touch => &["touch.wav", "touch.ogg"],
-            Self::Hanabi => &["touch_hanabi.wav", "hanabi.wav", "touch_hanabi.ogg"],
-            Self::Clock => &["clock.wav", "clock.ogg"],
+impl Biquad {
+    fn k_shelf(sample_rate: f64) -> Self {
+        let db = 3.999_843_853_973_347_f64;
+        let f0 = 1_681.974_450_955_533_f64;
+        let q = 0.707_175_236_955_419_6_f64;
+        let k = (PI * f0 / sample_rate).tan();
+        let vh = 10.0_f64.powf(db / 20.0);
+        let vb = vh.powf(0.499_666_774_154_541_6);
+        let a0 = 1.0 + k / q + k * k;
+        Self {
+            b0: (vh + vb * k / q + k * k) / a0,
+            b1: 2.0 * (k * k - vh) / a0,
+            b2: (vh - vb * k / q + k * k) / a0,
+            a1: 2.0 * (k * k - 1.0) / a0,
+            a2: (1.0 - k / q + k * k) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
         }
+    }
+
+    fn k_highpass(sample_rate: f64) -> Self {
+        let f0 = 38.135_470_876_024_44_f64;
+        let q = 0.500_327_037_323_877_3_f64;
+        let k = (PI * f0 / sample_rate).tan();
+        let a0 = 1.0 + k / q + k * k;
+        Self {
+            b0: 1.0 / a0,
+            b1: -2.0 / a0,
+            b2: 1.0 / a0,
+            a1: 2.0 * (k * k - 1.0) / a0,
+            a2: (1.0 - k / q + k * k) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x0: f64) -> f64 {
+        let y0 = self.b0 * x0 + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x0;
+        self.y2 = self.y1;
+        self.y1 = y0;
+        y0
     }
 }
 
-/// 单个时间轴打击音事件。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SfxEvent {
-    pub time_sec: f64,
-    pub kind: SfxKind,
-    pub gain: f32,
+/// 计算交错立体声 PCM 的 ITU-R BS.1770 K 加权 75ms 瞬时最大 RMS。
+pub fn measure_k_weighted_rms_stereo(samples: &[f32], sample_rate: u32) -> f64 {
+    let frames = samples.len() / 2;
+    if frames == 0 || sample_rate == 0 {
+        return 0.0;
+    }
+    let sr = sample_rate as f64;
+    let mut ls1 = Biquad::k_shelf(sr);
+    let mut ls2 = Biquad::k_highpass(sr);
+    let mut rs1 = Biquad::k_shelf(sr);
+    let mut rs2 = Biquad::k_highpass(sr);
+
+    let win = ((sr * SFX_LOUDNESS_WINDOW_SEC).round() as usize).max(1);
+    let mut ring = vec![0.0_f64; win];
+    let mut ring_idx = 0usize;
+    let mut sum = 0.0_f64;
+    let mut best_mean = 0.0_f64;
+
+    for f in 0..frames {
+        let l = ls2.process(ls1.process(samples[f * 2] as f64));
+        let r = rs2.process(rs1.process(samples[f * 2 + 1] as f64));
+        let p = 0.5 * (l * l + r * r);
+        if f < win {
+            ring[f] = p;
+            sum += p;
+            if f + 1 == win {
+                best_mean = best_mean.max(sum / win as f64);
+            }
+        } else {
+            sum += p - ring[ring_idx];
+            ring[ring_idx] = p;
+            ring_idx = (ring_idx + 1) % win;
+            best_mean = best_mean.max(sum / win as f64);
+        }
+    }
+    if frames < win {
+        best_mean = sum / frames as f64;
+    }
+    best_mean.max(0.0).sqrt()
+}
+
+/// 按 ITU-R BS.1770 K 加权 75ms 瞬时响度归一化立体声打击音，消除不同音源间响度断层。
+fn normalize_sfx_stereo(samples: &mut [f32], sample_rate: u32) {
+    let peak = samples
+        .iter()
+        .fold(0.0_f64, |acc, &s| acc.max((s as f64).abs()));
+    if peak <= 1e-6 {
+        return;
+    }
+    let k_rms = measure_k_weighted_rms_stereo(samples, sample_rate);
+    if k_rms <= 1e-6 {
+        return;
+    }
+    let gain = (SFX_TARGET_K_RMS / k_rms)
+        .clamp(SFX_NORM_GAIN_MIN, SFX_NORM_GAIN_MAX)
+        .min(1.0 / peak) as f32;
+    if (gain - 1.0).abs() > 1e-4 {
+        for s in samples {
+            *s *= gain;
+        }
+    }
 }
 
 /// 自动查找内置 `assets/SFX` 目录（按可执行文件同级 -> 工作目录 -> 开发工作区顺序探测）。
@@ -98,7 +182,7 @@ impl SfxBank {
         }
     }
 
-    /// 加载内置 `assets/SFX` 真实音效，并用可选的用户目录覆盖对应文件（并行解码）。
+    /// 加载内置 `assets/SFX` 真实音效，并用可选的用户目录覆盖对应文件（并行解码并归一化响度）。
     pub fn load_with_override(sample_rate: u32, custom_dir: Option<&Path>) -> Self {
         let mut clips: [Vec<f32>; SfxKind::COUNT] = std::array::from_fn(|_| Vec::new());
         let builtin = default_sfx_dir();
@@ -129,9 +213,11 @@ impl SfxBank {
                 .into_iter()
                 .map(|(kind, path)| {
                     scope.spawn(move || {
-                        decode_audio_file(&path)
-                            .ok()
-                            .map(|track| (kind, track.resample(sample_rate).samples))
+                        decode_audio_file(&path).ok().map(|track| {
+                            let mut samples = track.resample(sample_rate).samples;
+                            normalize_sfx_stereo(&mut samples, sample_rate);
+                            (kind, samples)
+                        })
                     })
                 })
                 .collect();
@@ -161,131 +247,6 @@ impl Default for SfxBank {
     fn default() -> Self {
         Self::load_with_override(DEFAULT_SAMPLE_RATE, None)
     }
-}
-
-/// 从已解析谱面提取按时间排序的完整打击音事件表。
-pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
-    let mut events = Vec::with_capacity(chart.notes.len() * 2);
-
-    for note in &chart.notes {
-        if !note.counts_for_score() {
-            continue;
-        }
-        match note.kind {
-            NoteKind::Tap => {
-                events.push(SfxEvent {
-                    time_sec: note.time_sec,
-                    kind: SfxKind::Answer,
-                    gain: 0.78,
-                });
-                let kind = if note.is_break {
-                    SfxKind::Break
-                } else if note.is_ex {
-                    SfxKind::Ex
-                } else {
-                    SfxKind::Tap
-                };
-                events.push(SfxEvent {
-                    time_sec: note.time_sec,
-                    kind,
-                    gain: 0.85,
-                });
-            }
-            NoteKind::Hold => {
-                events.push(SfxEvent {
-                    time_sec: note.time_sec,
-                    kind: SfxKind::Answer,
-                    gain: 0.78,
-                });
-                events.push(SfxEvent {
-                    time_sec: note.time_sec,
-                    kind: if note.is_break {
-                        SfxKind::Break
-                    } else if note.is_ex {
-                        SfxKind::Ex
-                    } else {
-                        SfxKind::Tap
-                    },
-                    gain: 0.82,
-                });
-                if note.hold_sec > 0.05 {
-                    events.push(SfxEvent {
-                        time_sec: note.time_sec + note.hold_sec,
-                        kind: SfxKind::Answer,
-                        gain: 0.55,
-                    });
-                }
-            }
-            NoteKind::Touch | NoteKind::TouchHold => {
-                events.push(SfxEvent {
-                    time_sec: note.time_sec,
-                    kind: SfxKind::Touch,
-                    gain: 0.82,
-                });
-                if note.is_hanabi {
-                    events.push(SfxEvent {
-                        time_sec: note.time_sec,
-                        kind: SfxKind::Hanabi,
-                        gain: 0.80,
-                    });
-                }
-            }
-            NoteKind::Slide => {
-                if !note.is_slide_no_head {
-                    events.push(SfxEvent {
-                        time_sec: note.time_sec,
-                        kind: SfxKind::Answer,
-                        gain: 0.78,
-                    });
-                    events.push(SfxEvent {
-                        time_sec: note.time_sec,
-                        kind: if note.is_break {
-                            SfxKind::Break
-                        } else if note.is_ex {
-                            SfxKind::Ex
-                        } else {
-                            SfxKind::Tap
-                        },
-                        gain: 0.82,
-                    });
-                }
-                for tr in &note.slides {
-                    if tr.is_mine {
-                        continue;
-                    }
-                    events.push(SfxEvent {
-                        time_sec: tr.start_time(note.time_sec),
-                        kind: if tr.is_break {
-                            SfxKind::SlideBreak
-                        } else {
-                            SfxKind::Slide
-                        },
-                        gain: 0.80,
-                    });
-                }
-            }
-            NoteKind::NoiseZone => {}
-        }
-    }
-
-    events.sort_by(|a, b| {
-        a.time_sec
-            .partial_cmp(&b.time_sec)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut deduped: Vec<SfxEvent> = Vec::with_capacity(events.len());
-    for ev in events {
-        let dup = deduped
-            .iter()
-            .rev()
-            .take_while(|prev| (ev.time_sec - prev.time_sec).abs() < 0.004)
-            .any(|prev| prev.kind == ev.kind);
-        if !dup {
-            deduped.push(ev);
-        }
-    }
-    deduped
 }
 
 /// 离线将 BGM 与打击音事件高精度混音为单个立体声 `AudioTrack`。

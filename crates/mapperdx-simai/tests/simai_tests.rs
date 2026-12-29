@@ -376,3 +376,64 @@ fn sample_alpha_d_button_wifi_preserves_d_endpoints() {
         );
     }
 }
+
+#[test]
+fn build_sfx_events_deduplicates_simultaneous_notes_and_respects_alpha_flags() {
+    use mapperdx_simai::{SfxKind, build_sfx_events};
+
+    // 同拍 4 押 Tap + 多分支 Slide + 双烟花 Touch，不应产生重复同类音效叠加
+    let src = "(120){4}\n1/3/5/7,1-3[4:1]*-5[4:1]*-7[4:1],B1f/B5f,1h[4:1],1,\nE\n";
+    let parsed = parse_chart(src, ParseOptions::default());
+    let events = build_sfx_events(&parsed.chart);
+
+    // t=0.0: 4 押 Tap 只产出 1 次 Answer + 1 次 Tap
+    let t0: Vec<_> = events.iter().filter(|e| e.time_sec.abs() < 1e-6).collect();
+    assert_eq!(t0.iter().filter(|e| e.kind == SfxKind::Answer).count(), 1);
+    assert_eq!(t0.iter().filter(|e| e.kind == SfxKind::Tap).count(), 1);
+
+    // t=1.0: 三分支滑星同拍启动只产出 1 次 Slide
+    let slide_at_1 = events
+        .iter()
+        .filter(|e| (e.time_sec - 1.0).abs() < 1e-6 && e.kind == SfxKind::Slide)
+        .count();
+    assert_eq!(slide_at_1, 1);
+
+    // t=1.0: 双烟花 Touch 只产出 1 次 Touch + 1 次 Hanabi
+    let t1_touch = events
+        .iter()
+        .filter(|e| (e.time_sec - 1.0).abs() < 1e-6 && e.kind == SfxKind::Touch)
+        .count();
+    let t1_hanabi = events
+        .iter()
+        .filter(|e| (e.time_sec - 1.0).abs() < 1e-6 && e.kind == SfxKind::Hanabi)
+        .count();
+    assert_eq!(t1_touch, 1);
+    assert_eq!(t1_hanabi, 1);
+
+    // t=2.0: Hold 释放 Answer(0.58) 与同拍 Tap Answer(0.68) 合并后应保留较大增益
+    let t2_answer = events
+        .iter()
+        .find(|e| (e.time_sec - 2.0).abs() < 1e-6 && e.kind == SfxKind::Answer)
+        .expect("t=2.0 应有 Answer");
+    assert!(t2_answer.gain >= 0.67);
+
+    // Alpha: 假星头+真滑轨仅出滑轨声，假滑轨/地雷/借用载体不出声
+    let alpha = parse_chart(
+        "(120){4}\n<FAKE*star=true>1-5[4:1],<FAKE*star=false,slide=true>1-5[4:1],<FAKE*false>1~[1-5[4:1]],\nE\n",
+        ParseOptions {
+            enable_alpha: true,
+            ..Default::default()
+        },
+    );
+    let aev = build_sfx_events(&alpha.chart);
+    assert!(!aev.iter().any(|e| e.time_sec.abs() < 1e-6));
+    assert!(
+        aev.iter()
+            .any(|e| (e.time_sec - 0.5).abs() < 1e-6 && e.kind == SfxKind::Slide)
+    );
+    assert!(
+        aev.iter()
+            .any(|e| (e.time_sec - 0.5).abs() < 1e-6 && e.kind == SfxKind::Tap)
+    );
+    assert!(!aev.iter().any(|e| (e.time_sec - 1.0).abs() < 1e-6));
+}
