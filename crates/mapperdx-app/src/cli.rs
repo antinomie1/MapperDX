@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicBool;
 
 use mapperdx_audio::{SfxBank, decode_audio_file};
 use mapperdx_export::{
-    AccelPreference, VideoAspectRatio, VideoCodec, VideoExportConfig, VideoQualityTier,
-    export_chart_video, probe_ffmpeg,
+    AccelPreference, FfmpegBackend, VideoAspectRatio, VideoCodec, VideoExportConfig,
+    VideoQualityTier, export_chart_video, probe_ffmpeg,
 };
 use mapperdx_muri::{MuriConfig, analyze_muri};
 use mapperdx_player::{CenterDisplayMode, PlayerConfig, PreparedChart};
@@ -29,8 +29,12 @@ pub fn try_run_cli(args: &[String]) -> Option<ExitCode> {
         "encoders" => {
             let probe = probe_ffmpeg("ffmpeg");
             println!(
-                "FFmpeg 可用: {} | 硬解加速: {:?}",
-                probe.ffmpeg_available, probe.hwaccels
+                "FFmpeg 可用: {} | 当前后端: {} (动态库={}, 二进制={}) | 硬解加速: {:?}",
+                probe.ffmpeg_available,
+                probe.backend,
+                probe.linked_available,
+                probe.binary_available,
+                probe.hwaccels
             );
             for enc in probe.encoders {
                 println!(
@@ -61,7 +65,7 @@ fn print_help() {
            mapperdx encoders                            探测可用硬编/软编与硬解后端\n\
            mapperdx check <maidata.txt> [--diff 5] [--alpha]\n\
                                                         解析谱面、输出统计与无理分析报告\n\
-           mapperdx export <maidata.txt> -o <out.mp4> [--diff 5] [--aspect 1:1|4:3|16:9|9:16] [--res 720p|1080p|1440p] [--width W --height H] [--fps 60] [--codec h264|h265|vp9|gif] [--accel auto|hw|sw] [--alpha]\n\
+           mapperdx export <maidata.txt> -o <out.mp4> [--diff 5] [--aspect 1:1|4:3|16:9|9:16] [--res 720p|1080p|1440p] [--width W --height H] [--fps 60] [--codec h264|h265|vp9|gif] [--accel auto|hw|sw] [--ffmpeg-backend auto|linked|binary] [--ffmpeg-bin PATH] [--alpha]\n\
                                                         离线渲染并导出带音频谱面视频"
     );
 }
@@ -200,6 +204,14 @@ fn cmd_export(args: &[String]) -> ExitCode {
                     _ => AccelPreference::AutoHardwareThenSoftware,
                 };
             }
+            "--ffmpeg-backend" => {
+                if let Some(b) = FfmpegBackend::parse_str(&w[1]) {
+                    cfg.ffmpeg_backend = b;
+                }
+            }
+            "--ffmpeg-bin" => {
+                cfg.ffmpeg_bin = w[1].clone();
+            }
             _ => {}
         }
     }
@@ -285,11 +297,12 @@ fn cmd_export(args: &[String]) -> ExitCode {
         Ok(done) => {
             eprintln!();
             println!(
-                "导出成功: {} ({} 帧, {:.2}s, 编码器 {}, 硬件编码={}, GPU渲染={})",
+                "导出成功: {} ({} 帧, {:.2}s, 编码器 {}, FFmpeg后端={}, 硬件编码={}, GPU渲染={})",
                 done.output_path.display(),
                 done.total_frames,
                 done.elapsed_sec,
                 done.encoder_name,
+                if done.used_linked_ffmpeg { "动态链接" } else { "外部二进制" },
                 done.used_hardware_encode,
                 done.used_gpu_render
             );

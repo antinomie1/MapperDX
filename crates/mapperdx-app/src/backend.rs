@@ -18,7 +18,8 @@ use mapperdx_audio::{
     decode_audio_file, write_wav_stereo_16,
 };
 use mapperdx_export::{
-    EncoderProbeResult, ExportProgress, VideoExportConfig, export_chart_video, probe_ffmpeg,
+    EncoderProbeResult, ExportProgress, FfmpegBackend, VideoExportConfig, export_chart_video,
+    probe_ffmpeg_with_backend,
 };
 use mapperdx_muri::{MuriAlertLevel, MuriReport, analyze_muri};
 use mapperdx_player::{
@@ -325,12 +326,7 @@ impl BackendState {
             loop_range: None,
             logs: init_logs,
             next_log_id: 1,
-            encoder_probe: EncoderProbeResult {
-                ffmpeg_available: false,
-                hwaccels: Vec::new(),
-                encoders: Vec::new(),
-                vaapi_render_node: None,
-            },
+            encoder_probe: EncoderProbeResult::default(),
             export_status: ExportStatusDto::Idle,
             bgm_track: None,
             bg_image_cache: None,
@@ -363,7 +359,16 @@ impl BackendState {
 
     /// 极速同步重解析（仅做词法解析 + 统计 + 轨迹预烘焙，不含阻塞的动态无理仿真，耗时 < 2ms）。
     fn reparse_fast(&mut self, reset_muri: bool) {
-        let out = parse_chart(
+        self.reparse_fast_inner(reset_muri, false);
+    }
+
+    /// 复用解析器 Alpha 语法检测：打开/切换谱面时若检出 Alpha 语法，仅在当前会话自动开启 Alpha 模式。
+    fn reparse_fast_auto_alpha(&mut self, reset_muri: bool) -> bool {
+        self.reparse_fast_inner(reset_muri, true)
+    }
+
+    fn reparse_fast_inner(&mut self, reset_muri: bool, auto_enable_alpha: bool) -> bool {
+        let mut out = parse_chart(
             &self.chart_text,
             ParseOptions {
                 enable_alpha: self.settings.enable_alpha_syntax,
@@ -371,6 +376,21 @@ impl BackendState {
                 default_bpm: self.document.whole_bpm.unwrap_or(120.0),
             },
         );
+        let mut auto_enabled = false;
+        if auto_enable_alpha && !self.settings.enable_alpha_syntax && out.detected_alpha {
+            self.settings.enable_alpha_syntax = true;
+            self.settings.player.enable_alpha_effects = true;
+            out = parse_chart(
+                &self.chart_text,
+                ParseOptions {
+                    enable_alpha: true,
+                    first_offset_sec: self.document.first_offset_sec,
+                    default_bpm: self.document.whole_bpm.unwrap_or(120.0),
+                },
+            );
+            self.push_log("info", "alpha", "检测到 Alpha 语法，已自动开启 Alpha 模式");
+            auto_enabled = true;
+        }
         let stats = compute_stats(&out.chart, 1.0);
         let bookmarks = extract_bookmarks(&self.chart_text, &out.chart);
         let timeline = build_timeline_meta(&out.chart);
@@ -398,6 +418,7 @@ impl BackendState {
         g.player_config = player_cfg;
         g.muri_report = Some(Arc::clone(&self.muri_report));
         g.wake();
+        auto_enabled
     }
 
     fn apply_bg_image(&mut self, path: PathBuf, img: Arc<BackgroundImage>) {
@@ -652,6 +673,7 @@ impl AppBackend {
             Appearance::Dark
         };
         let ffmpeg_bin = settings.export.ffmpeg_bin.clone();
+        let ffmpeg_backend = settings.export.ffmpeg_backend;
         let (state, render_shared) = BackendState::new(settings);
         let shared_state = Arc::new(Mutex::new(state));
         let channel = HostChannel::new();
@@ -673,7 +695,7 @@ impl AppBackend {
                     let mut rs = g.render_shared.lock();
                     rs.chart_dir = path.parent().map(Path::to_path_buf);
                 }
-                g.reparse_fast(true);
+                g.reparse_fast_auto_alpha(true);
                 seq
             };
             schedule_async_muri(&shared_state, &channel, 0);
@@ -686,7 +708,12 @@ impl AppBackend {
         }
 
         register_handlers(&channel, &shared_state);
-        spawn_ffmpeg_probe(ffmpeg_bin, Arc::clone(&shared_state), channel.clone());
+        spawn_ffmpeg_probe(
+            ffmpeg_bin,
+            ffmpeg_backend,
+            Arc::clone(&shared_state),
+            channel.clone(),
+        );
         spawn_playback_ticker(
             Arc::clone(&shared_state),
             Arc::clone(&render_shared),
@@ -703,13 +730,14 @@ impl AppBackend {
 
 fn spawn_ffmpeg_probe(
     ffmpeg_bin: String,
+    ffmpeg_backend: FfmpegBackend,
     state: Arc<Mutex<BackendState>>,
     channel: HostChannel,
 ) {
     let _ = std::thread::Builder::new()
         .name("mapperdx-ffmpeg-probe".to_owned())
         .spawn(move || {
-            let probe = probe_ffmpeg(&ffmpeg_bin);
+            let probe = probe_ffmpeg_with_backend(&ffmpeg_bin, ffmpeg_backend);
             state.lock().encoder_probe = probe.clone();
             let _ = channel.send(
                 "encoder.probe",
@@ -821,11 +849,12 @@ fn register_handlers(channel: &HostChannel, state: &Arc<Mutex<BackendState>>) {
                 let mut g = st.lock();
                 g.active_difficulty = diff;
                 g.chart_text = g.document.slot(diff).chart_text.clone();
-                g.reparse_fast(true);
+                let auto_enabled = g.reparse_fast_auto_alpha(true);
                 let log = g.push_log("info", "diff", diff.label());
                 json!({
                     "chartText": g.chart_text,
                     "snapshot": g.chart_snapshot(),
+                    "settings": if auto_enabled { serde_json::to_value(&g.settings).unwrap_or(JsonValue::Null) } else { JsonValue::Null },
                     "log": log,
                 })
             };
@@ -1258,7 +1287,7 @@ fn register_handlers(channel: &HostChannel, state: &Arc<Mutex<BackendState>>) {
                     rs.chart_dir = path.parent().map(Path::to_path_buf);
                     rs.bg_image = None;
                 }
-                g.reparse_fast(true);
+                g.reparse_fast_auto_alpha(true);
 
                 // 命中音频缓存时在 0.1ms 内直接复用，彻底免去重新解码
                 let mut cached_bgm = false;
@@ -1491,12 +1520,14 @@ fn register_handlers(channel: &HostChannel, state: &Arc<Mutex<BackendState>>) {
             next.locale = normalize_locale(&next.locale).to_owned();
             next.player.enable_alpha_effects = next.enable_alpha_syntax;
 
-            let (settings_out, snapshot, need_muri) = {
+            let (settings_out, snapshot, need_muri, reprobe_ffmpeg) = {
                 let mut g = st.lock();
                 let alpha_changed = g.settings.enable_alpha_syntax != next.enable_alpha_syntax;
                 let muri_changed = g.settings.auto_muri_analysis != next.auto_muri_analysis
                     || g.settings.muri != next.muri;
                 let sfx_dir_changed = g.settings.custom_sfx_dir != next.custom_sfx_dir;
+                let ffmpeg_changed = g.settings.export.ffmpeg_backend != next.export.ffmpeg_backend
+                    || g.settings.export.ffmpeg_bin != next.export.ffmpeg_bin;
 
                 g.settings = next.clone();
                 g.audio_engine.set_settings(next.audio.clone());
@@ -1517,12 +1548,25 @@ fn register_handlers(channel: &HostChannel, state: &Arc<Mutex<BackendState>>) {
                 } else {
                     None
                 };
-                (g.settings.clone(), snapshot, alpha_changed || muri_changed)
+                (
+                    g.settings.clone(),
+                    snapshot,
+                    alpha_changed || muri_changed,
+                    ffmpeg_changed,
+                )
             };
 
             call.resolve(json!({ "settings": settings_out, "snapshot": snapshot }));
             if need_muri {
                 schedule_async_muri(&st, &ch, 0);
+            }
+            if reprobe_ffmpeg {
+                spawn_ffmpeg_probe(
+                    settings_out.export.ffmpeg_bin,
+                    settings_out.export.ffmpeg_backend,
+                    Arc::clone(&st),
+                    ch.clone(),
+                );
             }
         });
     }

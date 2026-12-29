@@ -62,3 +62,54 @@ fn load_maidata_resets_stale_media_and_allows_shorter_track() {
     assert_eq!(init["bgmPath"], Value::Null);
     assert_eq!(init["coverPath"], Value::Null);
 }
+
+#[test]
+fn load_maidata_auto_enables_alpha_when_detected() {
+    let mut settings = rpc("app.init", json!({}))["settings"].clone();
+    settings["enable_alpha_syntax"] = json!(false);
+    settings["player"]["enable_alpha_effects"] = json!(false);
+    rpc("settings.patch", json!({ "settings": settings }));
+
+    // 纯标准谱面保持关闭
+    let plain = rpc(
+        "web.loadMaidata",
+        json!({
+            "name": "maidata.txt",
+            "text": "&inote_4=(120){4}\n1,2,3,4,\nE\n",
+            "resetMedia": true
+        }),
+    );
+    assert_eq!(plain["settings"]["enable_alpha_syntax"], json!(false));
+
+    // 加载首个非空难度即含 Alpha 语法的谱面时，自动开启 Alpha 模式
+    let alpha_doc = rpc(
+        "web.loadMaidata",
+        json!({
+            "name": "maidata.txt",
+            "text": "&inote_4=(120){4}\n1,2,3,4,\nE\n&inote_5=(120){4}\n<SHATTER*0.5>\n1d,2,\nE\n",
+            "resetMedia": true
+        }),
+    );
+    assert_eq!(alpha_doc["settings"]["enable_alpha_syntax"], json!(true));
+    assert_eq!(
+        alpha_doc["settings"]["player"]["enable_alpha_effects"],
+        json!(true)
+    );
+    assert!(
+        alpha_doc["snapshot"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| !d["message"].as_str().unwrap_or("").contains("未开启 Alpha")),
+        "自动开启 Alpha 后不应残留未开启警告"
+    );
+
+    // 切到标准难度再手动关闭后，切回 Alpha 难度仍会自动开启
+    settings["enable_alpha_syntax"] = json!(false);
+    settings["player"]["enable_alpha_effects"] = json!(false);
+    rpc("settings.patch", json!({ "settings": settings }));
+    let switched_plain = rpc("chart.setDifficulty", json!({ "slot": 4 }));
+    assert_eq!(switched_plain["settings"], Value::Null);
+    let switched_alpha = rpc("chart.setDifficulty", json!({ "slot": 5 }));
+    assert_eq!(switched_alpha["settings"]["enable_alpha_syntax"], json!(true));
+}

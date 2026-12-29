@@ -1,12 +1,16 @@
 [package]
 name = "mapperdx-export"
-description = "跨平台高性能 maimaiDX 谱面视频导出引擎（支持硬解/硬编与软解/软编自动探测及零落盘流式管道）"
+description = "跨平台高性能 maimaiDX 谱面视频导出引擎（默认动态链接 FFmpeg libav*，并保留外部 ffmpeg 二进制支持）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+
+[features]
+default = ["ffmpeg-lib"]
+ffmpeg-lib = ["dep:ffmpeg-next"]
 
 [dependencies]
 mapperdx-simai.workspace = true
@@ -17,3 +21,4 @@ serde.workspace = true
 thiserror.workspace = true
 log.workspace = true
 crossbeam-channel.workspace = true
+ffmpeg-next = { version = "9.1.0", optional = true, default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }

@@ -36,11 +36,12 @@ impl Default for ParseOptions {
     }
 }
 
-/// 解析输出：谱面模型 + 所有诊断。
+/// 解析输出：谱面模型 + 所有诊断 + 是否检测到 Alpha 语法。
 #[derive(Debug, Clone)]
 pub struct ParseOutput {
     pub chart: Chart,
     pub diagnostics: Vec<Diagnostic>,
+    pub detected_alpha: bool,
 }
 
 /// 字节偏移 -> (line, col) 快速查询索引。
@@ -100,6 +101,7 @@ pub fn parse_chart(source: &str, options: ParseOptions) -> ParseOutput {
             ..Default::default()
         },
         diagnostics: Vec::new(),
+        detected_alpha: false,
         current_stream: 0,
         next_stream_id: 1,
     };
@@ -164,9 +166,11 @@ pub fn parse_chart(source: &str, options: ParseOptions) -> ParseOutput {
         .unwrap_or(0.0);
     ctx.chart.duration_sec = ctx.chart.duration_sec.max(max_note_end).max(max_tp);
 
+    let detected_alpha = ctx.detected_alpha || !ctx.chart.alpha_events.is_empty();
     ParseOutput {
         chart: ctx.chart,
         diagnostics: ctx.diagnostics,
+        detected_alpha,
     }
 }
 
@@ -176,11 +180,23 @@ struct ParserContext<'a> {
     options: ParseOptions,
     chart: Chart,
     diagnostics: Vec<Diagnostic>,
+    detected_alpha: bool,
     current_stream: i32,
     next_stream_id: i32,
 }
 
 impl<'a> ParserContext<'a> {
+    fn flag_alpha(
+        &mut self,
+        start: usize,
+        end: usize,
+        time_sec: Option<f64>,
+        msg: impl Into<String>,
+    ) {
+        self.detected_alpha = true;
+        self.diag(DiagnosticSeverity::Warning, start, end, time_sec, msg);
+    }
+
     fn diag(
         &mut self,
         severity: DiagnosticSeverity,
@@ -250,8 +266,7 @@ impl<'a> ParserContext<'a> {
                     i += 1;
                 }
                 if !self.options.enable_alpha {
-                    self.diag(
-                        DiagnosticSeverity::Warning,
+                    self.flag_alpha(
                         comment_start,
                         i,
                         Some(time),
@@ -391,8 +406,7 @@ impl<'a> ParserContext<'a> {
                             self.parse_stream(body_start, end_pos, time, bpm, divisor, hs, true);
                             self.current_stream = saved_stream;
                         } else {
-                            self.diag(
-                                DiagnosticSeverity::Warning,
+                            self.flag_alpha(
                                 mark_start,
                                 end_pos + 2,
                                 Some(time),
@@ -420,8 +434,7 @@ impl<'a> ParserContext<'a> {
                         self.parse_stream(i + 1, line_end, time, bpm, divisor, hs, true);
                         self.current_stream = saved_stream;
                     } else {
-                        self.diag(
-                            DiagnosticSeverity::Warning,
+                        self.flag_alpha(
                             mark_start,
                             line_end,
                             Some(time),
@@ -679,8 +692,7 @@ impl<'a> ParserContext<'a> {
         // 提取所有 Alpha `~[...]` 继承后缀（图片 / Touch 距离 / 借用轨迹）
         let inherit = if expr.contains("~[") {
             if !self.options.enable_alpha {
-                self.diag(
-                    DiagnosticSeverity::Warning,
+                self.flag_alpha(
                     abs_start,
                     abs_end,
                     Some(time),
@@ -721,8 +733,7 @@ impl<'a> ParserContext<'a> {
         // 1. Alpha 噪域 `X`（例如 `XD1[8:1]`、`XC[4:1]`、`XA1`）
         if first == b'X' || first == b'x' {
             if !self.options.enable_alpha {
-                self.diag(
-                    DiagnosticSeverity::Warning,
+                self.flag_alpha(
                     abs_start,
                     abs_end,
                     Some(time),
@@ -1269,8 +1280,7 @@ impl<'a> ParserContext<'a> {
                 is_d_lane = true;
                 rest = &rest[1..];
             } else {
-                self.diag(
-                    DiagnosticSeverity::Warning,
+                self.flag_alpha(
                     abs_start,
                     abs_end,
                     Some(time),
@@ -1891,8 +1901,7 @@ impl<'a> ParserContext<'a> {
 
         // 其余全部属于 Alpha 扩展命令
         if !self.options.enable_alpha {
-            self.diag(
-                DiagnosticSeverity::Warning,
+            self.flag_alpha(
                 tok_start,
                 tok_end,
                 Some(time),

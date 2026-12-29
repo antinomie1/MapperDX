@@ -158,8 +158,10 @@ pub struct FrameScene {
     /// 有背景媒体时的圆盘内/外亮度（无背景时内圆自动纯黑）
     pub bg_brightness_inner: f32,
     pub bg_brightness_outer: f32,
-    /// Alpha 模式下延迟外圈压暗遮罩至音符层之上（将圆外飞入音符一并压暗）
+    /// Alpha 模式下延迟外圈压暗遮罩至音符层之上（将圆外飞入音符一并压暗，不遮挡 Layer 17/18 判定特效）
     pub defer_outer_cover: bool,
+    /// `sprites` 中 Layer 17/18（按键判定爆发特效与判定文字）开始的索引
+    pub judge_effect_start: usize,
     /// 动画闪光正弦波 `sin(t * 12.5)`
     pub anim_wave: f32,
     /// Layer 1-2: Alpha 33 区 Voronoi 噪域网格
@@ -864,7 +866,9 @@ pub fn evaluate_scene(
 
     // ------------------------------------------------------------------------
     // Layer 17: JudgeEffect（Hold 5 粒子光环 + Tap/Break 5 六边形爆发）
+    // 记录起始索引：Alpha 外圈延迟压暗遮罩必须画在此之前，避免遮蔽按键特效与判定文字
     // ------------------------------------------------------------------------
+    let judge_effect_start = sprites.len();
     emit_judge_effects_layer(&chart.notes, time_sec, note_scale, alpha_active, &mut sprites);
 
     // ------------------------------------------------------------------------
@@ -900,6 +904,7 @@ pub fn evaluate_scene(
         bg_brightness_inner: bg_inner,
         bg_brightness_outer: bg_outer,
         defer_outer_cover: alpha_active,
+        judge_effect_start,
         anim_wave: animated_sprite_wave(time_sec),
         noise,
         center_display_mode,

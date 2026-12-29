@@ -3,8 +3,9 @@ use std::sync::atomic::AtomicBool;
 
 use mapperdx_audio::SfxBank;
 use mapperdx_export::{
-    AccelPreference, RenderBackendPreference, VideoAspectRatio, VideoCodec, VideoExportConfig,
-    VideoQualityTier, export_chart_video, probe_ffmpeg,
+    AccelPreference, FfmpegBackend, RenderBackendPreference, VideoAspectRatio, VideoCodec,
+    VideoExportConfig, VideoQualityTier, export_chart_video, probe_ffmpeg,
+    probe_ffmpeg_with_backend,
 };
 use mapperdx_player::{PlayerConfig, PreparedChart};
 use mapperdx_simai::{ParseOptions, parse_chart};
@@ -60,6 +61,57 @@ fn probe_and_export_short_mp4_video() {
     assert!(meta.len() > 2048, "生成的 MP4 文件大小应合理: {}", meta.len());
     assert_eq!(res.total_frames, 30);
     assert!(progress_ticks > 0);
+    if probe.linked_available {
+        assert!(res.used_linked_ffmpeg, "默认应优先使用动态链接 FFmpeg (libav*)");
+    }
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn binary_backend_remains_functional() {
+    let probe = probe_ffmpeg_with_backend("ffmpeg", FfmpegBackend::Binary);
+    if !probe.binary_available {
+        return;
+    }
+    let parsed = parse_chart(
+        "(140){4}\n1,2,3,4,\nE\n",
+        ParseOptions::default(),
+    );
+    let prepared = Arc::new(PreparedChart::new(parsed.chart));
+    let out_path = std::env::temp_dir().join("mapperdx_export_binary_smoke.mp4");
+    let _ = std::fs::remove_file(&out_path);
+
+    let cfg = VideoExportConfig {
+        width: 320,
+        height: 320,
+        fps: 30,
+        codec: VideoCodec::H264,
+        accel: AccelPreference::SoftwareOnly,
+        render_backend: RenderBackendPreference::CpuOnly,
+        ffmpeg_backend: FfmpegBackend::Binary,
+        crf: 26,
+        start_sec: 0.0,
+        end_sec: Some(0.5),
+        output_path: out_path.clone(),
+        ..Default::default()
+    };
+
+    let sfx_bank = SfxBank::default();
+    let res = export_chart_video(
+        prepared,
+        PlayerConfig::default(),
+        None,
+        None,
+        &sfx_bank,
+        &cfg,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .expect("外部 ffmpeg 二进制后端应可正常导出");
+
+    assert!(!res.used_linked_ffmpeg);
+    assert!(out_path.is_file());
+    assert!(std::fs::metadata(&out_path).unwrap().len() > 1024);
     let _ = std::fs::remove_file(&out_path);
 }
 

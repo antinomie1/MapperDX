@@ -1,6 +1,4 @@
 export const enUS: Record<string, string> = {
-  "app.name": "MapperDX",
-
   // Menu
   "menu.file": "File",
   "menu.file.new": "New Project",
@@ -43,8 +41,6 @@ export const enUS: Record<string, string> = {
 
   // TopBar
   "top.untitled": "Untitled Chart",
-  "top.saved": "Saved",
-  "top.unsaved": "Unsaved",
   "top.swapLayout": "Swap Left/Right Layout",
   "top.toggleSidebar": "Toggle Sidebar",
   "top.toggleBottom": "Toggle Timeline",
@@ -165,11 +161,8 @@ export const enUS: Record<string, string> = {
   "editor.replaceAll": "All",
   "editor.jumpCursor": "Sync Playhead",
   "editor.normalize": "Normalize",
-  "editor.alpha": "Alpha",
   "dock.waveform": "Waveform",
   "dock.logs": "Logs",
-  "dock.setA": "Set A",
-  "dock.setB": "Set B",
   "dock.clearLoop": "Clear Loop",
   "dock.jumpCode": "Jump Code",
   "dock.noAudio": "No audio · Drag timeline to scrub",
@@ -280,7 +273,12 @@ export const enUS: Record<string, string> = {
   "settings.muriTapOnSlide": "Tap-on-Slide Tolerance",
   "settings.muriSlideHead": "Slide-Head Window",
   "settings.muriHandRadius": "Hand Radius",
+  "settings.ffmpegBackend": "FFmpeg Backend",
+  "settings.ffmpegBackend.auto": "Auto (Linked First)",
+  "settings.ffmpegBackend.linked": "Dynamic Library",
+  "settings.ffmpegBackend.binary": "External Binary",
   "settings.ffmpegPath": "FFmpeg Path",
+  "settings.webExportHint": "Web export prefers WebCodecs with built-in MP4/WebM muxing, falling back to MediaRecorder / GIF89a automatically.",
   "settings.close": "Done",
 
   // Export Modal
@@ -297,11 +295,16 @@ export const enUS: Record<string, string> = {
   "export.hwDecode": "Hardware Decode Background Video",
   "export.loopRange": "Range",
   "export.fullChart": "Full Chart",
-  "export.ffmpegReady": "FFmpeg Ready",
+  "export.ffmpegLinkedReady": "FFmpeg Ready (Linked)",
+  "export.ffmpegBinaryReady": "FFmpeg Ready (Binary)",
   "export.ffmpegMissing": "FFmpeg Not Found",
+  "export.webCodecsReady": "WebCodecs Ready",
+  "export.mediaRecorderReady": "MediaRecorder Fallback",
+  "export.webGifOnly": "GIF Export Only",
   "export.encoders": "%{count} encoders",
   "export.wavBtn": "Export WAV Only",
   "export.start": "Choose Output & Export Video",
+  "export.startWeb": "Render & Export Video",
   "export.cancel": "Cancel Export",
   "export.running": "Exporting %{rendered} / %{total} (%{fps} fps)",
   "export.done": "Export complete (%{sec}s · %{encoder})",

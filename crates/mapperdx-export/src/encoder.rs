@@ -1,9 +1,32 @@
-//! 跨平台 FFmpeg 硬编/软编与硬解能力探测。
+//! 跨平台 FFmpeg 硬编/软编与硬解能力探测（支持动态链接 `libav*` 与外部 `ffmpeg` 二进制）。
 
 use std::path::Path;
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
+
+/// FFmpeg 调用后端策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FfmpegBackend {
+    /// 默认优先动态链接 FFmpeg (`libav*`)，不可用或失败时回退外部 `ffmpeg` 二进制
+    #[default]
+    Auto,
+    /// 仅使用动态链接 FFmpeg (`libav*`)
+    Linked,
+    /// 仅使用外部 `ffmpeg` 二进制子进程
+    Binary,
+}
+
+impl FfmpegBackend {
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "linked" | "lib" | "dylib" | "shared" => Some(Self::Linked),
+            "binary" | "bin" | "cli" | "exe" => Some(Self::Binary),
+            _ => None,
+        }
+    }
+}
 
 /// 目标视频编码格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,54 +83,31 @@ pub struct DetectedEncoder {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncoderProbeResult {
     pub ffmpeg_available: bool,
+    #[serde(default)]
+    pub linked_available: bool,
+    #[serde(default)]
+    pub binary_available: bool,
+    #[serde(default)]
+    pub backend: String,
     pub hwaccels: Vec<String>,
     pub encoders: Vec<DetectedEncoder>,
     pub vaapi_render_node: Option<String>,
 }
 
-/// 探测当前系统中 FFmpeg 可用的硬件与软件编解码器。
-pub fn probe_ffmpeg(ffmpeg_bin: &str) -> EncoderProbeResult {
-    let mut res = EncoderProbeResult::default();
-
-    let Ok(enc_out) = Command::new(ffmpeg_bin)
-        .args(["-hide_banner", "-encoders"])
-        .output()
-    else {
-        return res;
-    };
-    if !enc_out.status.success() {
-        return res;
-    }
-    res.ffmpeg_available = true;
-
-    let enc_text = String::from_utf8_lossy(&enc_out.stdout);
-    let has_enc = |name: &str| {
-        enc_text
-            .lines()
-            .any(|line| line.split_whitespace().nth(1) == Some(name))
-    };
-
-    if let Ok(hw_out) = Command::new(ffmpeg_bin)
-        .args(["-hide_banner", "-hwaccels"])
-        .output()
-        && hw_out.status.success()
-    {
-        let hw_text = String::from_utf8_lossy(&hw_out.stdout);
-        for line in hw_text.lines().skip(1) {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.ends_with(':') {
-                res.hwaccels.push(trimmed.to_owned());
-            }
-        }
-    }
-
-    // 检查 Linux VAAPI 渲染节点
+pub(crate) fn detect_vaapi_render_node() -> Option<String> {
     for candidate in ["/dev/dri/renderD128", "/dev/dri/renderD129"] {
         if Path::new(candidate).exists() {
-            res.vaapi_render_node = Some(candidate.to_owned());
-            break;
+            return Some(candidate.to_owned());
         }
     }
+    None
+}
+
+pub(crate) fn collect_encoders_from(
+    has_vaapi_node: bool,
+    has_enc: impl Fn(&str) -> bool,
+) -> Vec<DetectedEncoder> {
+    let mut encoders = Vec::new();
 
     // 按优先级枚举跨平台硬件编码器
     let hw_table: &[(&str, VideoCodec, &str, bool)] = &[
@@ -127,11 +127,11 @@ pub fn probe_ffmpeg(ffmpeg_bin: &str) -> EncoderProbeResult {
     ];
 
     for &(name, codec, label, needs_vaapi) in hw_table {
-        if needs_vaapi && res.vaapi_render_node.is_none() {
+        if needs_vaapi && !has_vaapi_node {
             continue;
         }
         if has_enc(name) {
-            res.encoders.push(DetectedEncoder {
+            encoders.push(DetectedEncoder {
                 ffmpeg_name: name.to_owned(),
                 codec,
                 is_hardware: true,
@@ -152,7 +152,7 @@ pub fn probe_ffmpeg(ffmpeg_bin: &str) -> EncoderProbeResult {
     ];
     for &(name, codec, label) in sw_table {
         if has_enc(name) {
-            res.encoders.push(DetectedEncoder {
+            encoders.push(DetectedEncoder {
                 ffmpeg_name: name.to_owned(),
                 codec,
                 is_hardware: false,
@@ -162,7 +162,97 @@ pub fn probe_ffmpeg(ffmpeg_bin: &str) -> EncoderProbeResult {
         }
     }
 
+    encoders
+}
+
+/// 探测外部 `ffmpeg` 二进制可用的硬件与软件编解码器。
+pub fn probe_binary_ffmpeg(ffmpeg_bin: &str) -> EncoderProbeResult {
+    let mut res = EncoderProbeResult {
+        backend: "binary".to_owned(),
+        ..Default::default()
+    };
+
+    let Ok(enc_out) = Command::new(ffmpeg_bin)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+    else {
+        return res;
+    };
+    if !enc_out.status.success() {
+        return res;
+    }
+    res.ffmpeg_available = true;
+    res.binary_available = true;
+
+    let enc_text = String::from_utf8_lossy(&enc_out.stdout);
+    if let Ok(hw_out) = Command::new(ffmpeg_bin)
+        .args(["-hide_banner", "-hwaccels"])
+        .output()
+        && hw_out.status.success()
+    {
+        let hw_text = String::from_utf8_lossy(&hw_out.stdout);
+        for line in hw_text.lines().skip(1) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.ends_with(':') {
+                res.hwaccels.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    res.vaapi_render_node = detect_vaapi_render_node();
+    res.encoders = collect_encoders_from(res.vaapi_render_node.is_some(), |name| {
+        enc_text
+            .lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(name))
+    });
     res
+}
+
+/// 默认探测（优先动态链接 `libav*`，并同步记录外部 `ffmpeg` 二进制是否可用）。
+pub fn probe_ffmpeg(ffmpeg_bin: &str) -> EncoderProbeResult {
+    probe_ffmpeg_with_backend(ffmpeg_bin, FfmpegBackend::Auto)
+}
+
+/// 按指定后端策略探测 FFmpeg 环境能力。
+pub fn probe_ffmpeg_with_backend(ffmpeg_bin: &str, backend: FfmpegBackend) -> EncoderProbeResult {
+    #[cfg(feature = "ffmpeg-lib")]
+    let linked = crate::ffmpeg_lib::probe_linked_ffmpeg();
+    #[cfg(not(feature = "ffmpeg-lib"))]
+    let linked = EncoderProbeResult::default();
+
+    let binary = probe_binary_ffmpeg(ffmpeg_bin);
+
+    match backend {
+        FfmpegBackend::Linked => {
+            if linked.linked_available {
+                let mut res = linked;
+                res.binary_available = binary.binary_available;
+                res
+            } else {
+                EncoderProbeResult {
+                    ffmpeg_available: false,
+                    linked_available: false,
+                    binary_available: binary.binary_available,
+                    backend: "linked".to_owned(),
+                    ..Default::default()
+                }
+            }
+        }
+        FfmpegBackend::Binary => {
+            let mut res = binary;
+            res.linked_available = linked.linked_available;
+            res
+        }
+        FfmpegBackend::Auto => {
+            if linked.linked_available {
+                let mut res = linked;
+                res.binary_available = binary.binary_available;
+                res
+            } else {
+                binary
+            }
+        }
+    }
 }
 
 /// 根据编码格式与加速偏好筛选候选编码器队列（按尝试顺序排列）。

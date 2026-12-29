@@ -12,6 +12,7 @@ export type AccelPreference =
   | "AutoHardwareThenSoftware"
   | "HardwareOnly"
   | "SoftwareOnly";
+export type FfmpegBackend = "Auto" | "Linked" | "Binary";
 
 export interface PlayerConfig {
   note_speed: number;
@@ -75,6 +76,7 @@ export interface VideoExportConfig {
   pv_video_path: string | null;
   bg_image_path: string | null;
   output_path: string;
+  ffmpeg_backend: FfmpegBackend;
   ffmpeg_bin: string;
 }
 
@@ -224,6 +226,9 @@ export interface DetectedEncoder {
 
 export interface EncoderProbe {
   ffmpeg_available: boolean;
+  linked_available?: boolean;
+  binary_available?: boolean;
+  backend?: string;
   hwaccels: string[];
   encoders: DetectedEncoder[];
 }

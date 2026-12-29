@@ -84,7 +84,7 @@ impl Default for AppSettings {
             locale: default_locale(),
             enable_alpha_syntax: false,
             auto_muri_analysis: true,
-            editor_font_size: 15.0,
+            editor_font_size: 18.0,
             editor_soft_wrap: false,
             swap_layout: false,
             library_dir: None,

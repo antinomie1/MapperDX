@@ -16,6 +16,7 @@ import {
   exportWavDialog,
   fileBaseName,
   insertInEditor,
+  isWeb,
   jumpToLineAndTime,
   libraryDir,
   libraryItems,
@@ -876,7 +877,7 @@ function ToolsSection() {
 /** 导出与音视频工具面板。 */
 function MediaSection() {
   const padSec = signal(2.0);
-  const ffmpegOk = () => encoderProbe().ffmpeg_available;
+  const ffmpegCliOk = () => !isWeb && Boolean(encoderProbe().binary_available ?? encoderProbe().ffmpeg_available);
 
   return (
     <View class="flex-col gap-4">
@@ -912,66 +913,68 @@ function MediaSection() {
         </View>
       </View>
 
-      <View class="flex-col gap-2">
-        <SectionHeader title={t("media.audioTools")} />
-        <SurfaceCard class="gap-3">
-          <SliderRow
-            label={t("media.prependSec")}
-            valueText={`${padSec().toFixed(1)}s`}
-            value={padSec()}
-            min={0.5}
-            max={10}
-            step={0.5}
-            onChange={(v) => padSec.set(v)}
-          />
-          <ActionButton
-            size="sm"
-            variant="tonal"
-            disabled={!ffmpegOk() || !bgmPath()}
-            label={t("media.prependBtn")}
-            onPress={() => { void runMediaPrependBlank(padSec(), true); }}
-          />
-          <View class="flex-row gap-1.5">
-            <ActionButton
-              class="flex-1"
-              size="sm"
-              disabled={!ffmpegOk() || !bgmPath()}
-              label={t("media.convertMp3")}
-              onPress={() => { void runMediaConvertAudio("mp3"); }}
+      <If when={!isWeb}>
+        <View class="flex-col gap-2">
+          <SectionHeader title={t("media.audioTools")} />
+          <SurfaceCard class="gap-3">
+            <SliderRow
+              label={t("media.prependSec")}
+              valueText={`${padSec().toFixed(1)}s`}
+              value={padSec()}
+              min={0.5}
+              max={10}
+              step={0.5}
+              onChange={(v) => padSec.set(v)}
             />
             <ActionButton
-              class="flex-1"
               size="sm"
-              disabled={!ffmpegOk() || !bgmPath()}
-              label={t("media.convertOgg")}
-              onPress={() => { void runMediaConvertAudio("ogg"); }}
+              variant="tonal"
+              disabled={!ffmpegCliOk() || !bgmPath()}
+              label={t("media.prependBtn")}
+              onPress={() => { void runMediaPrependBlank(padSec(), true); }}
             />
-            <ActionButton
-              class="flex-1"
-              size="sm"
-              disabled={!ffmpegOk() || !bgmPath()}
-              label={t("media.convertWav")}
-              onPress={() => { void runMediaConvertAudio("wav"); }}
-            />
-          </View>
-        </SurfaceCard>
-      </View>
+            <View class="flex-row gap-1.5">
+              <ActionButton
+                class="flex-1"
+                size="sm"
+                disabled={!ffmpegCliOk() || !bgmPath()}
+                label={t("media.convertMp3")}
+                onPress={() => { void runMediaConvertAudio("mp3"); }}
+              />
+              <ActionButton
+                class="flex-1"
+                size="sm"
+                disabled={!ffmpegCliOk() || !bgmPath()}
+                label={t("media.convertOgg")}
+                onPress={() => { void runMediaConvertAudio("ogg"); }}
+              />
+              <ActionButton
+                class="flex-1"
+                size="sm"
+                disabled={!ffmpegCliOk() || !bgmPath()}
+                label={t("media.convertWav")}
+                onPress={() => { void runMediaConvertAudio("wav"); }}
+              />
+            </View>
+          </SurfaceCard>
+        </View>
 
-      <View class="flex-col gap-2">
-        <SectionHeader title={t("media.videoTools")} />
-        <SurfaceCard class="gap-2">
-          <ActionButton
-            size="sm"
-            icon="film"
-            disabled={!ffmpegOk()}
-            label={t("media.compressPv")}
-            onPress={() => { void runMediaCompressPv(); }}
-          />
-          <If when={!ffmpegOk()}>
-            <Text class="text-[12px] text-muted-foreground">{t("media.ffmpegHint")}</Text>
-          </If>
-        </SurfaceCard>
-      </View>
+        <View class="flex-col gap-2">
+          <SectionHeader title={t("media.videoTools")} />
+          <SurfaceCard class="gap-2">
+            <ActionButton
+              size="sm"
+              icon="film"
+              disabled={!ffmpegCliOk()}
+              label={t("media.compressPv")}
+              onPress={() => { void runMediaCompressPv(); }}
+            />
+            <If when={!ffmpegCliOk()}>
+              <Text class="text-[12px] text-muted-foreground">{t("media.ffmpegHint")}</Text>
+            </If>
+          </SurfaceCard>
+        </View>
+      </If>
     </View>
   );
 }

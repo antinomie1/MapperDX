@@ -1,4 +1,5 @@
 import { setColorScheme, setTheme } from "nsh";
+import { Scrollbar } from "nsh/base";
 
 export interface CanvasPalette {
   bg: string;
@@ -143,11 +144,24 @@ const DARK_CANVAS: CanvasPalette = {
 let themeRegistered = false;
 
 export function applyAppTheme(themeId: string): void {
+  const isLight = themeId.toLowerCase() === "light";
   if (!themeRegistered) {
     setTheme(THEME_CONFIG);
     themeRegistered = true;
   }
-  setColorScheme(themeId.toLowerCase() === "light" ? "light" : "dark");
+  setColorScheme(isLight ? "light" : "dark");
+  Scrollbar.setTheme({
+    mode: "always",
+    minThumbLength: 36,
+    vertical: {
+      class: "absolute inset-y-0 right-0 w-[10px] p-[2px]",
+      thumbClass: "w-full rounded-full bg-foreground/30 hover:bg-foreground/50",
+    },
+    horizontal: {
+      class: "absolute inset-x-0 bottom-0 h-[10px] p-[2px]",
+      thumbClass: "h-full rounded-full bg-foreground/30 hover:bg-foreground/50",
+    },
+  });
 }
 
 export function canvasPalette(themeId: string): CanvasPalette {

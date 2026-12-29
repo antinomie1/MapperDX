@@ -197,6 +197,7 @@ export function CenterWorkspace() {
               softWrap={settings().editor_soft_wrap}
               fontSize={settings().editor_font_size}
               lineHeight={Math.round(settings().editor_font_size * 1.5)}
+              scrollbarInset={{ right: 10, bottom: 10 }}
               search={searchProp()}
               diagnostics={editorDiags()}
               onChange={(val: unknown) => {

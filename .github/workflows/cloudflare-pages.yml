@@ -75,7 +75,7 @@ jobs:
         run: |
           rm -rf site
           mkdir -p site
-          cp examples/web-editor/index.html examples/web-editor/host.js site/
+          cp examples/web-editor/index.html examples/web-editor/host.js examples/web-editor/video-export.js site/
           cp -r examples/web-editor/dist site/dist
           cp -r assets site/assets
 
@@ -101,6 +101,7 @@ jobs:
           host_src = host_src.replace(wasm_target, f"./dist/mapperdx_web_editor_bg.{h}.wasm", 1)
           host_src = host_src.replace(glue_target, f"./dist/mapperdx_web_editor.js?v={h}")
           host_src = host_src.replace(nsh_target, f"./dist/nsh.js?v={h}", 1)
+          host_src = host_src.replace("./video-export.js", f"./video-export.js?v={h}", 1)
           host.write_text(host_src, encoding="utf-8")
 
           idx = pathlib.Path("site/index.html")

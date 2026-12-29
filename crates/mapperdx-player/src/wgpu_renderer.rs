@@ -1982,19 +1982,27 @@ impl WgpuChartRenderer {
         for d in &scene.backdrop_sprites {
             packed.push(self.convert_sprite(d, &scene.custom_images).0);
         }
-        // 将主盘面精灵按纹理（内置图集 / 自定义图）连续分批
-        let mut main_runs: Vec<(Option<u32>, u32, u32)> = Vec::new();
+        // 将主盘面精灵按纹理（内置图集 / 自定义图）连续分批；
+        // 在 `judge_effect_start` 处切分，确保 Alpha 延迟外圈遮罩位于音符之上、判定特效之下
+        let split_at = scene.judge_effect_start.min(scene.sprites.len());
+        let mut note_runs: Vec<(Option<u32>, u32, u32)> = Vec::new();
+        let mut effect_runs: Vec<(Option<u32>, u32, u32)> = Vec::new();
         let main_base = packed.len() as u32;
         for (i, d) in scene.sprites.iter().enumerate() {
             let (gpu_inst, custom_idx) = self.convert_sprite(d, &scene.custom_images);
             packed.push(gpu_inst);
             let slot = main_base + i as u32;
-            if let Some(last) = main_runs.last_mut()
+            let runs = if i < split_at {
+                &mut note_runs
+            } else {
+                &mut effect_runs
+            };
+            if let Some(last) = runs.last_mut()
                 && last.0 == custom_idx
             {
                 last.2 = slot + 1;
             } else {
-                main_runs.push((custom_idx, slot, slot + 1));
+                runs.push((custom_idx, slot, slot + 1));
             }
         }
         if !packed.is_empty() {
@@ -2200,11 +2208,11 @@ impl WgpuChartRenderer {
                 rpass.draw(0..6, start..start + backdrop_len as u32);
             }
 
-            // 1e-notes. Layer 6..18: 主盘面音符与判定特效（完整 MOVE + ROTATE + FLIP，按纹理连续分批）
-            if !main_runs.is_empty() {
+            // 1e-notes. Layer 6..16: 主盘面音符与轨道（完整 MOVE + ROTATE + FLIP，按纹理连续分批）
+            if !note_runs.is_empty() || !effect_runs.is_empty() {
                 rpass.set_pipeline(&self.sprite_pipeline);
                 rpass.set_vertex_buffer(0, self.instance_buf.slice(..));
-                for (custom_idx, start, end) in &main_runs {
+                for (custom_idx, start, end) in &note_runs {
                     let bg = custom_idx
                         .and_then(|i| scene.custom_images.get(i as usize))
                         .and_then(|p| self.custom_textures.get(p))
@@ -2215,11 +2223,26 @@ impl WgpuChartRenderer {
                 }
             }
 
-            // 1f. Alpha 延迟外圈压暗遮罩（位于音符之上，将圆外飞入音符同步压暗）
+            // 1f. Alpha 延迟外圈压暗遮罩（位于音符之上、按键判定特效之下，不遮蔽 Tap/Break/Hold 爆发特效）
             if defer_outer {
                 rpass.set_pipeline(&self.outer_cover_pipeline);
                 rpass.set_bind_group(0, &self.outer_cover_bind_group, &[]);
                 rpass.draw(0..3, 0..1);
+            }
+
+            // 1g. Layer 17..18: 按键判定爆发特效与判定文字（永远置于外圈遮罩之上，清晰无遮蔽）
+            if !effect_runs.is_empty() {
+                rpass.set_pipeline(&self.sprite_pipeline);
+                rpass.set_vertex_buffer(0, self.instance_buf.slice(..));
+                for (custom_idx, start, end) in &effect_runs {
+                    let bg = custom_idx
+                        .and_then(|i| scene.custom_images.get(i as usize))
+                        .and_then(|p| self.custom_textures.get(p))
+                        .and_then(|opt| opt.as_ref().map(|(_, bg, _)| bg))
+                        .unwrap_or(&self.atlas_bind_group);
+                    rpass.set_bind_group(0, bg, &[]);
+                    rpass.draw(0..6, *start..*end);
+                }
             }
         }
 

@@ -100,6 +100,25 @@ fn textured_atlas_and_gpu_cpu_rendering() {
         gpu.render_to_rgba(&scene, &mut gpu_rgba);
         assert_eq!(gpu_rgba.len(), 256 * 256 * 4);
     }
+
+    // Alpha 延迟外圈压暗遮罩必须在 Layer 17 按键判定特效之前绘制，不得遮蔽特效
+    let fx_chart = parse_chart("(120){4}\n1,,,,\nE\n", ParseOptions::default());
+    let fx_prepared = PreparedChart::new(fx_chart.chart);
+    let fx_cfg = PlayerConfig {
+        enable_alpha_effects: true,
+        ..Default::default()
+    };
+    let fx_scene = evaluate_scene(&fx_prepared, 0.12, &fx_cfg, None, None);
+    assert!(
+        fx_scene.judge_effect_start < fx_scene.sprites.len(),
+        "Tap 命中后应产生 Layer 17 按键特效"
+    );
+    assert!(
+        fx_scene.sprites[fx_scene.judge_effect_start..]
+            .iter()
+            .any(|s| s.sprite == mapperdx_player::SpriteId::JudgeEffectTap),
+        "judge_effect_start 之后应包含 JudgeEffectTap"
+    );
 }
 
 #[test]

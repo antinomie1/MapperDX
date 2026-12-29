@@ -2,6 +2,7 @@ import { Text, View } from "nsh";
 import { t } from "../i18n";
 import {
   fileBaseName,
+  isWeb,
   patchSettings,
   pickCustomSfxFolder,
   pickCustomSkinFolder,
@@ -11,6 +12,7 @@ import {
 } from "../store";
 import type {
   CenterDisplayMode,
+  FfmpegBackend,
   FireworkStyle,
   JudgeLineStyle,
   SkinPreset,
@@ -533,26 +535,55 @@ export function SettingsModal() {
         </If>
 
         <If when={settingsTab() === "export"}>
-          <SurfaceCard>
-            <FieldRow
-              label={t("settings.ffmpegPath")}
-              value={cfg().export.ffmpeg_bin}
-              onChange={(v) => {
-                void patchSettings((s) => {
-                  s.export.ffmpeg_bin = v;
-                });
-              }}
-            />
-            <SwitchRow
-              label={t("export.hwDecode")}
-              checked={cfg().export.hw_decode_pv}
-              onChange={(v) => {
-                void patchSettings((s) => {
-                  s.export.hw_decode_pv = v;
-                });
-              }}
-            />
-          </SurfaceCard>
+          <If
+            when={!isWeb}
+            else={
+              <SurfaceCard>
+                <Text class="text-[13px] text-muted-foreground">
+                  {t("settings.webExportHint")}
+                </Text>
+              </SurfaceCard>
+            }
+          >
+            <View class="flex-col gap-4">
+              <View class="flex-col gap-2">
+                <SectionHeader title={t("settings.ffmpegBackend")} />
+                <SegmentedControl<FfmpegBackend>
+                  value={cfg().export.ffmpeg_backend ?? "Auto"}
+                  options={[
+                    { value: "Auto", label: t("settings.ffmpegBackend.auto") },
+                    { value: "Linked", label: t("settings.ffmpegBackend.linked") },
+                    { value: "Binary", label: t("settings.ffmpegBackend.binary") },
+                  ]}
+                  onChange={(v) => {
+                    void patchSettings((s) => {
+                      s.export.ffmpeg_backend = v;
+                    });
+                  }}
+                />
+              </View>
+              <SurfaceCard>
+                <FieldRow
+                  label={t("settings.ffmpegPath")}
+                  value={cfg().export.ffmpeg_bin}
+                  onChange={(v) => {
+                    void patchSettings((s) => {
+                      s.export.ffmpeg_bin = v;
+                    });
+                  }}
+                />
+                <SwitchRow
+                  label={t("export.hwDecode")}
+                  checked={cfg().export.hw_decode_pv}
+                  onChange={(v) => {
+                    void patchSettings((s) => {
+                      s.export.hw_decode_pv = v;
+                    });
+                  }}
+                />
+              </SurfaceCard>
+            </View>
+          </If>
         </If>
       </ModalShell>
     </If>

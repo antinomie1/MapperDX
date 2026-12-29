@@ -7,6 +7,7 @@ import {
   exportStatus,
   exportWavDialog,
   formatTimecode,
+  isWeb,
   loopRange,
   patchSettings,
   settings,
@@ -78,6 +79,18 @@ export function ExportModal() {
     return `${formatTimecode(lr[0])} – ${formatTimecode(lr[1])}`;
   };
 
+  const backendStatusText = () => {
+    const p = probe();
+    if (isWeb) {
+      if (p.backend === "webcodecs") return t("export.webCodecsReady");
+      if (p.backend === "mediarecorder") return t("export.mediaRecorderReady");
+      return t("export.webGifOnly");
+    }
+    if (!p.ffmpeg_available) return t("export.ffmpegMissing");
+    if (p.backend === "linked") return t("export.ffmpegLinkedReady");
+    return t("export.ffmpegBinaryReady");
+  };
+
   return (
     <If when={exportOpen()}>
       <ModalShell
@@ -106,8 +119,8 @@ export function ExportModal() {
               <ActionButton
                 variant="primary"
                 icon="export"
-                disabled={!probe().ffmpeg_available}
-                label={t("export.start")}
+                disabled={!isWeb && !probe().ffmpeg_available}
+                label={isWeb ? t("export.startWeb") : t("export.start")}
                 onPress={() => { void startVideoExportDialog(); }}
               />
             </If>
@@ -122,9 +135,7 @@ export function ExportModal() {
         <SurfaceCard>
           <View class="flex-row items-center justify-between">
             <Text class="text-[14px] font-semibold text-foreground">
-              {probe().ffmpeg_available
-                ? t("export.ffmpegReady")
-                : t("export.ffmpegMissing")}
+              {backendStatusText()}
             </Text>
             <Text class="text-[13px] font-mono text-muted-foreground">
               {`${cfg().width}×${cfg().height} · ${t("export.encoders", { count: probe().encoders.length })}`}
@@ -232,16 +243,18 @@ export function ExportModal() {
             <Text class="text-[14px] text-foreground">{t("export.loopRange")}</Text>
             <Text class="text-[13px] font-mono font-medium text-foreground">{rangeText()}</Text>
           </View>
-          <View class="h-px bg-border" />
-          <SwitchRow
-            label={t("export.hwDecode")}
-            checked={cfg().hw_decode_pv}
-            onChange={(v) => {
-              void patchSettings((s) => {
-                s.export.hw_decode_pv = v;
-              });
-            }}
-          />
+          <If when={!isWeb}>
+            <View class="h-px bg-border" />
+            <SwitchRow
+              label={t("export.hwDecode")}
+              checked={cfg().hw_decode_pv}
+              onChange={(v) => {
+                void patchSettings((s) => {
+                  s.export.hw_decode_pv = v;
+                });
+              }}
+            />
+          </If>
         </SurfaceCard>
 
         <If when={status().state === "running"}>

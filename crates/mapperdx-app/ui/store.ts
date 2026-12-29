@@ -66,7 +66,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   locale: "zh-CN",
   enable_alpha_syntax: false,
   auto_muri_analysis: true,
-  editor_font_size: 15,
+  editor_font_size: 18,
   editor_soft_wrap: false,
   swap_layout: false,
   library_dir: null,
@@ -131,6 +131,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     pv_video_path: null,
     bg_image_path: null,
     output_path: "output.mp4",
+    ffmpeg_backend: "Auto",
     ffmpeg_bin: "ffmpeg",
   },
 };
@@ -361,10 +362,14 @@ export async function selectDifficulty(slot: number): Promise<void> {
   const res = (await host.call("chart.setDifficulty", { slot })) as {
     chartText: string;
     snapshot: ChartSnapshot;
+    settings?: AppSettings | null;
     log?: LogEntry;
   };
   batch(() => {
     chartText.set(res.chartText);
+    if (res.settings) {
+      settings.set(res.settings);
+    }
     applySnapshot(res.snapshot);
     appendLog(res.log);
   });
@@ -755,6 +760,11 @@ export async function pickCustomSfxFolder(): Promise<void> {
 }
 
 export async function startVideoExportDialog(): Promise<void> {
+  if (isWeb) {
+    exportOpen.set(true);
+    await host.call("export.start", {});
+    return;
+  }
   const codec = settings().export.codec;
   const ext = codec === "Vp9" ? "webm" : codec === "Gif" ? "gif" : "mp4";
   const path = await FileDialog.saveFile({
@@ -772,6 +782,14 @@ export async function cancelVideoExport(): Promise<void> {
 
 export async function exportWavDialog(): Promise<void> {
   const base = (metadata().title.trim() || "chart").replace(/[\\/:*?"<>|]/g, "_");
+  if (isWeb) {
+    const res = (await host.call("export.audioWav", {
+      fileName: `${base}_mix.wav`,
+    })) as { ok?: boolean; error?: string; log?: LogEntry };
+    appendLog(res?.log);
+    showToast(res?.ok ? `${base}_mix.wav` : (res?.error ?? "Failed"));
+    return;
+  }
   const path = await FileDialog.saveFile({
     fileName: `${base}_mix.wav`,
     filters: [{ name: "WAV", extensions: ["wav"] }],

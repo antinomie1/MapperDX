@@ -124,8 +124,9 @@ fn parse_alpha_full_coverage_and_toggle() {
         "E\n"
     );
 
-    // 默认关闭 Alpha：不生成 Alpha 事件和噪域，并给出警告
+    // 默认关闭 Alpha：不生成 Alpha 事件和噪域，并给出警告且 detected_alpha = true
     let off = parse_chart(src, ParseOptions::default());
+    assert!(off.detected_alpha);
     assert!(off.chart.alpha_events.is_empty());
     assert!(off
         .chart
@@ -133,6 +134,10 @@ fn parse_alpha_full_coverage_and_toggle() {
         .iter()
         .all(|n| n.kind != NoteKind::NoiseZone));
     assert!(!off.diagnostics.is_empty());
+
+    // 标准谱面不应误报 Alpha 语法
+    let plain = parse_chart("(120){4}\n1,2,3,4,1-5[4:1],,,,\nE\n", ParseOptions::default());
+    assert!(!plain.detected_alpha);
 
     // 开启 Alpha：完整解析所有扩展语法
     let on = parse_chart(

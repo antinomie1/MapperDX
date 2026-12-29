@@ -1,5 +1,11 @@
 import { createPlayer } from "./dist/nsh.js";
 import * as glue from "./dist/mapperdx_web_editor.js";
+import {
+  encodeWav16Stereo,
+  exportWebChartVideo,
+  mixOfflineAudioBuffer,
+  probeWebVideoEncoders,
+} from "./video-export.js";
 
 const ASSETS_BASE = "../../assets";
 const SETTINGS_KEY = "mapperdx_web_editor_settings_v1";
@@ -35,6 +41,9 @@ let bgmFileBytes = null;
 let bgmFileName = null;
 let coverFileBytes = null;
 let coverFileName = null;
+let pvVideoFile = null;
+let webExportRunning = false;
+let webExportCancelled = false;
 
 // Web Audio API 播放、响度归一化与波形提取
 const SFX_TARGET_K_RMS = 10 ** (-13.5 / 20);
@@ -419,6 +428,7 @@ function clearJsMediaState() {
   bgmFileName = null;
   coverFileBytes = null;
   coverFileName = null;
+  pvVideoFile = null;
 }
 
 function resetPlaybackState() {
@@ -484,6 +494,12 @@ async function loadFilesBatch(entries, { isFolder = false } = {}) {
       (x.file.type.startsWith("image/") || /\.(png|jpe?g|webp)$/.test(x.base)),
   );
 
+  const videoItem =
+    items.find((x) => x.base === "pv.mp4" || x.base === "pv.webm") ||
+    items.find(
+      (x) => x.file.type.startsWith("video/") || /\.(mp4|webm|mov|m4v)$/.test(x.base),
+    );
+
   if (chartItem) {
     resetPlaybackState();
     if (replaceAll) {
@@ -527,6 +543,16 @@ async function loadFilesBatch(entries, { isFolder = false } = {}) {
     const bytes = new Uint8Array(await img.file.arrayBuffer());
     if (epoch !== mediaLoadEpoch) return;
     glue.web_editor_register_custom_image(img.rel, bytes);
+  }
+
+  if (videoItem) {
+    pvVideoFile = videoItem.file;
+    nshPlayer?.hostEvent("log.push", {
+      id: Date.now(),
+      level: "info",
+      tag: "PV",
+      message: `已挂载背景视频：${videoItem.file.name}（导出时自动合成）`,
+    });
   }
 
   if (audioItem) {
@@ -696,6 +722,120 @@ async function handleHostCall(method, args = {}) {
         log: { id: Date.now(), level: "info", tag: "PNG", message: "已导出高清 PNG 截图" },
       };
     }
+    case "export.cancel": {
+      webExportCancelled = true;
+      return { cancelled: true };
+    }
+    case "export.audioWav": {
+      const cfg = JSON.parse(glue.web_editor_rpc("app.init", "{}")).settings?.export || {};
+      const startSec = loopRange ? loopRange[0] : 0;
+      const endSec = loopRange ? loopRange[1] : durationSec;
+      try {
+        await decodeSfxBuffers();
+        const mixed = await mixOfflineAudioBuffer({
+          bgmBuffer: audioBuffer,
+          sfxEvents,
+          sfxBuffers: sfxBufferMap,
+          sfxNormGains: sfxNormGainMap,
+          startSec,
+          endSec,
+          bgmVolume: Number(cfg.bgm_volume ?? 0.85),
+          sfxVolume: Number(cfg.sfx_volume ?? 0.75),
+          sampleRate: 48000,
+        });
+        const wavBytes = encodeWav16Stereo(mixed);
+        const fileName = args.fileName || "chart_mix.wav";
+        downloadBlob(fileName, new Blob([wavBytes], { type: "audio/wav" }));
+        return {
+          ok: true,
+          log: { id: Date.now(), level: "info", tag: "WAV", message: `已导出混音 WAV：${fileName}` },
+        };
+      } catch (err) {
+        const message = String(err?.message || err);
+        return {
+          ok: false,
+          error: message,
+          log: { id: Date.now(), level: "error", tag: "WAV", message },
+        };
+      }
+    }
+    case "export.start": {
+      if (webExportRunning) {
+        throw new Error("export already running");
+      }
+      const initState = JSON.parse(glue.web_editor_rpc("app.init", "{}"));
+      const exportCfg = initState.settings?.export || {};
+      const title = initState.snapshot?.metadata?.title || "mapperdx_export";
+      const startSec = loopRange ? loopRange[0] : Number(exportCfg.start_sec || 0);
+      const endSec = loopRange
+        ? loopRange[1]
+        : exportCfg.end_sec
+          ? Number(exportCfg.end_sec)
+          : Math.max(startSec + 1, durationSec + 1.2);
+
+      webExportRunning = true;
+      webExportCancelled = false;
+      nshPlayer?.hostEvent("export.status", {
+        state: "running",
+        rendered: 0,
+        total: 1,
+        fps: 0,
+        stage: "init",
+        encoder: "",
+      });
+
+      void (async () => {
+        try {
+          if (sfxRawMap.size > 0 && sfxBufferMap.size < sfxRawMap.size) {
+            await decodeSfxBuffers();
+          }
+          refreshSfxEvents();
+          const result = await exportWebChartVideo({
+            glue,
+            exportCfg,
+            title,
+            bgmBuffer: audioBuffer,
+            sfxEvents,
+            sfxBuffers: sfxBufferMap,
+            sfxNormGains: sfxNormGainMap,
+            pvBlob: pvVideoFile,
+            startSec,
+            endSec,
+            isCancelled: () => webExportCancelled,
+            onProgress: (st) => nshPlayer?.hostEvent("export.status", st),
+          });
+          if (result?.cancelled) {
+            nshPlayer?.hostEvent("export.status", { state: "idle" });
+            return;
+          }
+          nshPlayer?.hostEvent("export.status", {
+            state: "done",
+            outputPath: result.outputPath,
+            elapsedSec: result.elapsedSec,
+            encoder: result.encoder,
+            hw: Boolean(result.hw),
+          });
+          nshPlayer?.hostEvent("log.push", {
+            id: Date.now(),
+            level: "info",
+            tag: "EXPORT",
+            message: `${result.outputPath} (${result.elapsedSec.toFixed(1)}s · ${result.encoder})`,
+          });
+        } catch (err) {
+          const message = String(err?.message || err);
+          nshPlayer?.hostEvent("export.status", { state: "failed", message });
+          nshPlayer?.hostEvent("log.push", {
+            id: Date.now(),
+            level: "error",
+            tag: "EXPORT",
+            message,
+          });
+        } finally {
+          webExportRunning = false;
+        }
+      })();
+      return { started: true };
+    }
     case "app.init": {
       try {
         const saved = localStorage.getItem(SETTINGS_KEY);
@@ -713,6 +853,12 @@ async function handleHostCall(method, args = {}) {
       const initRes = JSON.parse(glue.web_editor_rpc("app.init", "{}"));
       durationSec = initRes.snapshot?.durationSec || 4;
       refreshSfxEvents();
+      const expCfg = initRes.settings?.export;
+      initRes.encoderProbe = await probeWebVideoEncoders(
+        Number(expCfg?.width || 1080),
+        Number(expCfg?.height || 1080),
+        Number(expCfg?.fps || 60),
+      );
       return initRes;
     }
     case "settings.patch": {
@@ -726,6 +872,15 @@ async function handleHostCall(method, args = {}) {
         applyAudioSettings(res.settings.audio);
         if (res.settings.player?.skin_preset) {
           await fetchSkin(res.settings.player.skin_preset);
+        }
+        if (res.settings.export) {
+          void probeWebVideoEncoders(
+            Number(res.settings.export.width || 1080),
+            Number(res.settings.export.height || 1080),
+            Number(res.settings.export.fps || 60),
+          ).then((probe) => {
+            nshPlayer?.hostEvent("encoder.probe", probe);
+          });
         }
       }
       return res;

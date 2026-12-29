@@ -1,6 +1,4 @@
 export const zhCN: Record<string, string> = {
-  "app.name": "MapperDX",
-
   // Menu
   "menu.file": "文件",
   "menu.file.new": "新建工程",
@@ -43,8 +41,6 @@ export const zhCN: Record<string, string> = {
 
   // TopBar
   "top.untitled": "未命名谱面",
-  "top.saved": "已保存",
-  "top.unsaved": "未保存",
   "top.swapLayout": "交换左右布局",
   "top.toggleSidebar": "切换侧边栏",
   "top.toggleBottom": "切换时间轴",
@@ -165,11 +161,8 @@ export const zhCN: Record<string, string> = {
   "editor.replaceAll": "全部替换",
   "editor.jumpCursor": "同步光标时间",
   "editor.normalize": "整理",
-  "editor.alpha": "Alpha",
   "dock.waveform": "波形",
   "dock.logs": "日志",
-  "dock.setA": "设 A",
-  "dock.setB": "设 B",
   "dock.clearLoop": "清除循环",
   "dock.jumpCode": "定位代码",
   "dock.noAudio": "未加载音频 · 可直接拖动时间轴",
@@ -280,7 +273,12 @@ export const zhCN: Record<string, string> = {
   "settings.muriTapOnSlide": "撞尾容差",
   "settings.muriSlideHead": "外键冲突窗口",
   "settings.muriHandRadius": "手部半径",
+  "settings.ffmpegBackend": "FFmpeg 后端",
+  "settings.ffmpegBackend.auto": "自动 (优先动态库)",
+  "settings.ffmpegBackend.linked": "动态链接",
+  "settings.ffmpegBackend.binary": "外部二进制",
   "settings.ffmpegPath": "FFmpeg 路径",
+  "settings.webExportHint": "网页端优先使用 WebCodecs + 内置 MP4/WebM 封装器，不支持时自动回退 MediaRecorder / GIF89a。",
   "settings.close": "完成",
 
   // Export Modal
@@ -297,11 +295,16 @@ export const zhCN: Record<string, string> = {
   "export.hwDecode": "硬件解码背景视频",
   "export.loopRange": "导出区间",
   "export.fullChart": "完整谱面",
-  "export.ffmpegReady": "FFmpeg 就绪",
+  "export.ffmpegLinkedReady": "FFmpeg 就绪 (动态链接)",
+  "export.ffmpegBinaryReady": "FFmpeg 就绪 (外部二进制)",
   "export.ffmpegMissing": "未检测到 FFmpeg",
+  "export.webCodecsReady": "WebCodecs 就绪",
+  "export.mediaRecorderReady": "MediaRecorder 兼容模式",
+  "export.webGifOnly": "仅支持 GIF 导出",
   "export.encoders": "%{count} 个编码器",
   "export.wavBtn": "仅导出 WAV",
   "export.start": "选择路径并导出视频",
+  "export.startWeb": "渲染并导出视频",
   "export.cancel": "取消导出",
   "export.running": "正在导出 %{rendered} / %{total} (%{fps} fps)",
   "export.done": "导出完成 (%{sec}s · %{encoder})",
