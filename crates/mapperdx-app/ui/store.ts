@@ -535,9 +535,6 @@ export async function patchSettings(mutate: (draft: AppSettings) => void): Promi
   const next: AppSettings = JSON.parse(JSON.stringify(cur));
   mutate(next);
   next.player.enable_alpha_effects = next.enable_alpha_syntax;
-  if (next.enable_alpha_syntax) {
-    next.player.show_muri_overlay = false;
-  }
   if (next.theme_id !== cur.theme_id) {
     applyAppTheme(next.theme_id);
   }
@@ -572,17 +569,14 @@ export async function toggleLayoutSwap(): Promise<void> {
 
 export async function runMuriCheck(): Promise<void> {
   const res = (await host.call("muri.run", {})) as {
-    disabledByAlpha: boolean;
     snapshot: ChartSnapshot;
     log?: LogEntry;
   };
   batch(() => {
     applySnapshot(res.snapshot);
     appendLog(res.log);
-    if (!res.disabledByAlpha) {
-      showInspector.set(true);
-      inspectorTab.set("muri");
-    }
+    showInspector.set(true);
+    inspectorTab.set("muri");
   });
 }
 

@@ -791,21 +791,19 @@ impl WebEditorState {
                 message: d.message.clone(),
             });
         }
-        if !self.alpha_syntax {
-            for m in &self.muri_report.diagnostics {
-                out.push(DiagnosticDto {
-                    line: (m.span.line as u32).saturating_sub(1),
-                    col: (m.span.col as u32).saturating_sub(1),
-                    len: 2,
-                    time_sec: m.time_sec,
-                    severity: match m.level {
-                        MuriAlertLevel::Muri => "error",
-                        MuriAlertLevel::Warning => "warning",
-                    },
-                    source: "muri",
-                    message: m.detail.clone(),
-                });
-            }
+        for m in &self.muri_report.diagnostics {
+            out.push(DiagnosticDto {
+                line: (m.span.line as u32).saturating_sub(1),
+                col: (m.span.col as u32).saturating_sub(1),
+                len: 2,
+                time_sec: m.time_sec,
+                severity: match m.level {
+                    MuriAlertLevel::Muri => "error",
+                    MuriAlertLevel::Warning => "warning",
+                },
+                source: "muri",
+                message: m.detail.clone(),
+            });
         }
         self.diagnostics = out;
     }
@@ -826,9 +824,9 @@ impl WebEditorState {
         self.timeline = build_timeline_meta(&parsed.chart);
         self.duration_sec = parsed.chart.duration_sec.max(self.audio_duration_sec).max(4.0);
 
-        if run_muri && !self.alpha_syntax {
+        if run_muri {
             self.muri_report = Arc::new(analyze_muri(&parsed.chart, &self.muri_config));
-        } else if self.alpha_syntax {
+        } else {
             self.muri_report = Arc::new(MuriReport::default());
         }
 
@@ -838,17 +836,10 @@ impl WebEditorState {
 
         let mut cfg = self.player_config.clone();
         cfg.enable_alpha_effects = self.alpha_syntax;
-        if self.alpha_syntax {
-            cfg.show_muri_overlay = false;
-        }
         let mut sh = self.render_shared.lock();
         sh.prepared = prepared;
         sh.player_config = cfg;
-        sh.muri_report = if self.alpha_syntax {
-            None
-        } else {
-            Some(Arc::clone(&self.muri_report))
-        };
+        sh.muri_report = Some(Arc::clone(&self.muri_report));
         sh.wake();
     }
 
@@ -1102,12 +1093,6 @@ impl WebEditorState {
                 json!({ "line": line0 + 1, "col": col0 + 1, "timeSec": time_sec })
             }
             "muri.run" => {
-                if self.alpha_syntax {
-                    return json!({
-                        "disabledByAlpha": true,
-                        "snapshot": self.snapshot()
-                    });
-                }
                 self.rebuild_chart(true);
                 let log = self.push_log(
                     "info",
@@ -1119,7 +1104,6 @@ impl WebEditorState {
                     ),
                 );
                 json!({
-                    "disabledByAlpha": false,
                     "snapshot": self.snapshot(),
                     "log": log
                 })
@@ -1128,6 +1112,7 @@ impl WebEditorState {
                 let next = args.get("settings").cloned().unwrap_or_else(|| self.settings.clone());
                 let prev_alpha = self.alpha_syntax;
                 let prev_auto_muri = self.auto_muri;
+                let prev_muri_config = self.muri_config.clone();
                 self.alpha_syntax = next
                     .get("enable_alpha_syntax")
                     .and_then(Value::as_bool)
@@ -1147,16 +1132,15 @@ impl WebEditorState {
                     self.muri_config = mc;
                 }
                 self.settings = next;
-                let need_rebuild = prev_alpha != self.alpha_syntax || prev_auto_muri != self.auto_muri;
+                let need_rebuild = prev_alpha != self.alpha_syntax
+                    || prev_auto_muri != self.auto_muri
+                    || prev_muri_config != self.muri_config;
                 if need_rebuild {
                     self.rebuild_chart(self.auto_muri);
                     json!({ "settings": self.settings, "snapshot": self.snapshot() })
                 } else {
                     let mut cfg = self.player_config.clone();
                     cfg.enable_alpha_effects = self.alpha_syntax;
-                    if self.alpha_syntax {
-                        cfg.show_muri_overlay = false;
-                    }
                     let mut sh = self.render_shared.lock();
                     sh.player_config = cfg;
                     sh.wake();

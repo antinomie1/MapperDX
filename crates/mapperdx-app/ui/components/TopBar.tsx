@@ -99,7 +99,6 @@ export function useApplicationMenu(): void {
           {
             label: t("menu.chart.runMuri"),
             shortcut: "f6",
-            disabled: alpha,
             onSelect: () => { void runMuriCheck(); },
           },
           {
@@ -147,14 +146,11 @@ export function useApplicationMenu(): void {
           },
           {
             label: t("menu.view.muriOverlay"),
-            checked: !alpha && cfg.player.show_muri_overlay,
-            disabled: alpha,
+            checked: cfg.player.show_muri_overlay,
             onSelect: () => {
-              if (!alpha) {
-                void patchSettings((s) => {
-                  s.player.show_muri_overlay = !s.player.show_muri_overlay;
-                });
-              }
+              void patchSettings((s) => {
+                s.player.show_muri_overlay = !s.player.show_muri_overlay;
+              });
             },
           },
           { type: "separator" },

@@ -251,9 +251,6 @@ impl BackendState {
     fn synced_player_config(&self) -> mapperdx_player::PlayerConfig {
         let mut cfg = self.settings.player.clone();
         cfg.enable_alpha_effects = self.settings.enable_alpha_syntax;
-        if self.settings.enable_alpha_syntax {
-            cfg.show_muri_overlay = false;
-        }
         cfg
     }
 
@@ -272,7 +269,7 @@ impl BackendState {
         let stats = compute_stats(&parse_out.chart, 1.0);
         let bookmarks = extract_bookmarks(&initial_text, &parse_out.chart);
         let timeline = build_timeline_meta(&parse_out.chart);
-        let muri = if settings.auto_muri_analysis && !settings.enable_alpha_syntax {
+        let muri = if settings.auto_muri_analysis {
             Arc::new(analyze_muri(&parse_out.chart, &settings.muri))
         } else {
             Arc::new(MuriReport::default())
@@ -289,18 +286,11 @@ impl BackendState {
 
         let mut init_player_cfg = settings.player.clone();
         init_player_cfg.enable_alpha_effects = settings.enable_alpha_syntax;
-        if settings.enable_alpha_syntax {
-            init_player_cfg.show_muri_overlay = false;
-        }
 
         let render_shared = Arc::new(Mutex::new(PlayerRenderShared {
             prepared: Arc::clone(&prepared),
             player_config: init_player_cfg,
-            muri_report: if settings.enable_alpha_syntax {
-                None
-            } else {
-                Some(Arc::clone(&muri))
-            },
+            muri_report: Some(Arc::clone(&muri)),
             bg_image: None,
             chart_dir: None,
             is_playing: false,
@@ -310,12 +300,7 @@ impl BackendState {
             dirty_frames: AtomicU8::new(2),
         }));
 
-        let diagnostics = build_editor_diagnostics(
-            &parse_out.diagnostics,
-            &prepared.chart,
-            &muri,
-            settings.enable_alpha_syntax,
-        );
+        let diagnostics = build_editor_diagnostics(&parse_out.diagnostics, &prepared.chart, &muri);
 
         let init_logs = Vec::new();
 
@@ -393,16 +378,11 @@ impl BackendState {
         let sfx = Arc::new(build_sfx_events(&out.chart));
         let prepared = Arc::new(PreparedChart::new(out.chart));
 
-        if reset_muri || self.settings.enable_alpha_syntax || !self.settings.auto_muri_analysis {
+        if reset_muri || !self.settings.auto_muri_analysis {
             self.muri_report = Arc::new(MuriReport::default());
         }
         self.syntax_diags = out.diagnostics;
-        self.diagnostics = build_editor_diagnostics(
-            &self.syntax_diags,
-            &prepared.chart,
-            &self.muri_report,
-            self.settings.enable_alpha_syntax,
-        );
+        self.diagnostics = build_editor_diagnostics(&self.syntax_diags, &prepared.chart, &self.muri_report);
         self.stats = stats;
         self.bookmarks = bookmarks;
         self.timeline = timeline;
@@ -416,11 +396,7 @@ impl BackendState {
         let mut g = self.render_shared.lock();
         g.prepared = prepared;
         g.player_config = player_cfg;
-        g.muri_report = if self.settings.enable_alpha_syntax {
-            None
-        } else {
-            Some(Arc::clone(&self.muri_report))
-        };
+        g.muri_report = Some(Arc::clone(&self.muri_report));
         g.wake();
     }
 
@@ -535,7 +511,7 @@ impl BackendState {
 fn schedule_async_muri(state: &Arc<Mutex<BackendState>>, channel: &HostChannel, delay_ms: u64) {
     let (gen_arc, expected_gen, prepared, muri_cfg, enabled) = {
         let g = state.lock();
-        let enabled = g.settings.auto_muri_analysis && !g.settings.enable_alpha_syntax;
+        let enabled = g.settings.auto_muri_analysis;
         let expected = g.muri_gen.fetch_add(1, Ordering::AcqRel) + 1;
         (
             Arc::clone(&g.muri_gen),
@@ -563,16 +539,11 @@ fn schedule_async_muri(state: &Arc<Mutex<BackendState>>, channel: &HostChannel, 
         }
         let snap = {
             let mut g = st.lock();
-            if g.settings.enable_alpha_syntax || g.muri_gen.load(Ordering::Acquire) != expected_gen {
+            if g.muri_gen.load(Ordering::Acquire) != expected_gen {
                 return;
             }
             g.muri_report = Arc::clone(&report);
-            g.diagnostics = build_editor_diagnostics(
-                &g.syntax_diags,
-                &g.prepared_chart.chart,
-                &report,
-                g.settings.enable_alpha_syntax,
-            );
+            g.diagnostics = build_editor_diagnostics(&g.syntax_diags, &g.prepared_chart.chart, &report);
             {
                 let mut rs = g.render_shared.lock();
                 rs.muri_report = Some(report);
@@ -1484,29 +1455,10 @@ fn register_handlers(channel: &HostChannel, state: &Arc<Mutex<BackendState>>) {
         let st = Arc::clone(state);
         channel.handle("muri.run", move |call: HostCall| {
             let mut g = st.lock();
-            if g.settings.enable_alpha_syntax {
-                g.muri_report = Arc::new(MuriReport::default());
-                {
-                    let mut rs = g.render_shared.lock();
-                    rs.muri_report = None;
-                    rs.player_config.show_muri_overlay = false;
-                    rs.wake();
-                }
-                call.resolve(json!({
-                    "disabledByAlpha": true,
-                    "snapshot": g.chart_snapshot(),
-                }));
-                return;
-            }
             let report = Arc::new(analyze_muri(&g.prepared_chart.chart, &g.settings.muri));
             let s = report.summary.clone();
             g.muri_report = Arc::clone(&report);
-            g.diagnostics = build_editor_diagnostics(
-                &g.syntax_diags,
-                &g.prepared_chart.chart,
-                &report,
-                false,
-            );
+            g.diagnostics = build_editor_diagnostics(&g.syntax_diags, &g.prepared_chart.chart, &report);
             {
                 let mut rs = g.render_shared.lock();
                 rs.muri_report = Some(report);
@@ -1515,7 +1467,6 @@ fn register_handlers(channel: &HostChannel, state: &Arc<Mutex<BackendState>>) {
             let level = if s.muri_count > 0 { "warn" } else { "info" };
             let log = g.push_log(level, "muri", format!("{} / {}", s.muri_count, s.warning_count));
             call.resolve(json!({
-                "disabledByAlpha": false,
                 "snapshot": g.chart_snapshot(),
                 "log": log,
             }));
@@ -1539,9 +1490,6 @@ fn register_handlers(channel: &HostChannel, state: &Arc<Mutex<BackendState>>) {
             next.theme_id = normalize_theme_id(&next.theme_id).to_owned();
             next.locale = normalize_locale(&next.locale).to_owned();
             next.player.enable_alpha_effects = next.enable_alpha_syntax;
-            if next.enable_alpha_syntax {
-                next.player.show_muri_overlay = false;
-            }
 
             let (settings_out, snapshot, need_muri) = {
                 let mut g = st.lock();
@@ -1559,9 +1507,6 @@ fn register_handlers(channel: &HostChannel, state: &Arc<Mutex<BackendState>>) {
                 {
                     let mut rs = g.render_shared.lock();
                     rs.player_config = g.synced_player_config();
-                    if next.enable_alpha_syntax {
-                        rs.muri_report = None;
-                    }
                     rs.wake();
                 }
 
@@ -1615,7 +1560,7 @@ fn register_handlers(channel: &HostChannel, state: &Arc<Mutex<BackendState>>) {
                     }
                 }
                 let player_cfg = g.synced_player_config();
-                let muri = if !g.settings.enable_alpha_syntax && player_cfg.show_muri_overlay {
+                let muri = if player_cfg.show_muri_overlay {
                     Some(Arc::clone(&g.muri_report))
                 } else {
                     None
@@ -1837,7 +1782,7 @@ fn register_handlers(channel: &HostChannel, state: &Arc<Mutex<BackendState>>) {
                 (
                     Arc::clone(&g.prepared_chart),
                     g.synced_player_config(),
-                    if !g.settings.enable_alpha_syntax && g.settings.player.show_muri_overlay {
+                    if g.settings.player.show_muri_overlay {
                         Some(Arc::clone(&g.muri_report))
                     } else {
                         None
@@ -2057,7 +2002,6 @@ fn build_editor_diagnostics(
     syntax: &[mapperdx_simai::Diagnostic],
     chart: &Chart,
     muri: &MuriReport,
-    alpha_enabled: bool,
 ) -> Vec<DiagnosticDto> {
     let mut out = Vec::with_capacity(syntax.len() + muri.diagnostics.len());
     for d in syntax {
@@ -2075,21 +2019,19 @@ fn build_editor_diagnostics(
             message: d.message.clone(),
         });
     }
-    if !alpha_enabled {
-        for md in &muri.diagnostics {
-            out.push(DiagnosticDto {
-                line: md.span.line.saturating_sub(1) as u32,
-                col: md.span.col.saturating_sub(1) as u32,
-                len: md.span.byte_end.saturating_sub(md.span.byte_start).clamp(1, 16) as u32,
-                time_sec: md.time_sec,
-                severity: match md.level {
-                    MuriAlertLevel::Muri => "error",
-                    MuriAlertLevel::Warning => "warning",
-                },
-                source: "muri",
-                message: format!("[{}] {}", md.kind.label_zh(), md.detail),
-            });
-        }
+    for md in &muri.diagnostics {
+        out.push(DiagnosticDto {
+            line: md.span.line.saturating_sub(1) as u32,
+            col: md.span.col.saturating_sub(1) as u32,
+            len: md.span.byte_end.saturating_sub(md.span.byte_start).clamp(1, 16) as u32,
+            time_sec: md.time_sec,
+            severity: match md.level {
+                MuriAlertLevel::Muri => "error",
+                MuriAlertLevel::Warning => "warning",
+            },
+            source: "muri",
+            message: format!("[{}] {}", md.kind.label_zh(), md.detail),
+        });
     }
     out
 }

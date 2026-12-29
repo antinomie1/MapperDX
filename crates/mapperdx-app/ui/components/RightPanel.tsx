@@ -171,98 +171,86 @@ function StatsTab() {
 }
 
 function MuriTab() {
-  const alpha = () => settings().enable_alpha_syntax;
   const rep = () => muriReport();
 
   return (
     <Scroll class="flex-1 min-h-0 bg-card">
       <View class="p-3 flex-col gap-3">
+        <View class="flex-row items-center justify-between gap-2">
+          <View class="flex-row items-center gap-2">
+            <View class="px-2.5 h-8 rounded-[6px] bg-background border border-border flex-row items-center gap-2">
+              <Text class="text-[13px] text-muted-foreground">{t("muri.count")}</Text>
+              <Text
+                class={
+                  rep().summary.muriCount > 0
+                    ? "text-[14px] font-semibold font-mono text-destructive"
+                    : "text-[14px] font-semibold font-mono text-foreground"
+                }
+              >
+                {String(rep().summary.muriCount)}
+              </Text>
+            </View>
+            <View class="px-2.5 h-8 rounded-[6px] bg-background border border-border flex-row items-center gap-2">
+              <Text class="text-[13px] text-muted-foreground">{t("muri.warning")}</Text>
+              <Text class="text-[14px] font-semibold font-mono text-foreground">
+                {String(rep().summary.warningCount)}
+              </Text>
+            </View>
+          </View>
+          <ActionButton
+            size="sm"
+            variant="tonal"
+            icon="refresh"
+            label={t("muri.run")}
+            onPress={() => { void runMuriCheck(); }}
+          />
+        </View>
+
         <If
-          when={!alpha()}
+          when={rep().items.length > 0}
           else={
             <SurfaceCard>
-              <Text class="text-[13px] text-muted-foreground">
-                {t("muri.disabledAlpha")}
-              </Text>
+              <Text class="text-[13px] text-muted-foreground">{t("muri.clean")}</Text>
             </SurfaceCard>
           }
         >
-          <View class="flex-row items-center justify-between gap-2">
-            <View class="flex-row items-center gap-2">
-              <View class="px-2.5 h-8 rounded-[6px] bg-background border border-border flex-row items-center gap-2">
-                <Text class="text-[13px] text-muted-foreground">{t("muri.count")}</Text>
-                <Text
-                  class={
-                    rep().summary.muriCount > 0
-                      ? "text-[14px] font-semibold font-mono text-destructive"
-                      : "text-[14px] font-semibold font-mono text-foreground"
-                  }
+          <View class="flex-col gap-1.5">
+            <Each
+              of={rep().items}
+              key={(m, idx) => `${m.kind}-${m.line}-${m.timeSec}-${idx}`}
+            >
+              {(item) => (
+                <Button
+                  class="p-2.5 rounded-[8px] bg-background border border-border hover:bg-accent flex-col gap-1 transition-colors"
+                  onPress={() => {
+                    jumpToLineAndTime(
+                      Math.max(0, item().line - 1),
+                      Math.max(0, item().col - 1),
+                      item().timeSec,
+                    );
+                  }}
                 >
-                  {String(rep().summary.muriCount)}
-                </Text>
-              </View>
-              <View class="px-2.5 h-8 rounded-[6px] bg-background border border-border flex-row items-center gap-2">
-                <Text class="text-[13px] text-muted-foreground">{t("muri.warning")}</Text>
-                <Text class="text-[14px] font-semibold font-mono text-foreground">
-                  {String(rep().summary.warningCount)}
-                </Text>
-              </View>
-            </View>
-            <ActionButton
-              size="sm"
-              variant="tonal"
-              icon="refresh"
-              label={t("muri.run")}
-              onPress={() => { void runMuriCheck(); }}
-            />
-          </View>
-
-          <If
-            when={rep().items.length > 0}
-            else={
-              <SurfaceCard>
-                <Text class="text-[13px] text-muted-foreground">{t("muri.clean")}</Text>
-              </SurfaceCard>
-            }
-          >
-            <View class="flex-col gap-1.5">
-              <Each
-                of={rep().items}
-                key={(m, idx) => `${m.kind}-${m.line}-${m.timeSec}-${idx}`}
-              >
-                {(item) => (
-                  <Button
-                    class="p-2.5 rounded-[8px] bg-background border border-border hover:bg-accent flex-col gap-1 transition-colors"
-                    onPress={() => {
-                      jumpToLineAndTime(
-                        Math.max(0, item().line - 1),
-                        Math.max(0, item().col - 1),
-                        item().timeSec,
-                      );
-                    }}
-                  >
-                    <View class="flex-row items-center justify-between w-full">
-                      <Text
-                        class={
-                          item().level === "muri"
-                            ? "text-[13px] font-semibold text-destructive"
-                            : "text-[13px] font-semibold text-foreground"
-                        }
-                      >
-                        {muriKindLabel(item().kind)}
-                      </Text>
-                      <Text class="text-[12px] font-mono text-muted-foreground">
-                        {`${item().timeSec.toFixed(2)}s · L${item().line}`}
-                      </Text>
-                    </View>
-                    <Text class="text-[13px] text-muted-foreground w-full">
-                      {item().detail}
+                  <View class="flex-row items-center justify-between w-full">
+                    <Text
+                      class={
+                        item().level === "muri"
+                          ? "text-[13px] font-semibold text-destructive"
+                          : "text-[13px] font-semibold text-foreground"
+                      }
+                    >
+                      {muriKindLabel(item().kind)}
                     </Text>
-                  </Button>
-                )}
-              </Each>
-            </View>
-          </If>
+                    <Text class="text-[12px] font-mono text-muted-foreground">
+                      {`${item().timeSec.toFixed(2)}s · L${item().line}`}
+                    </Text>
+                  </View>
+                  <Text class="text-[13px] text-muted-foreground w-full">
+                    {item().detail}
+                  </Text>
+                </Button>
+              )}
+            </Each>
+          </View>
         </If>
       </View>
     </Scroll>
@@ -271,7 +259,6 @@ function MuriTab() {
 
 export function RightPanel() {
   const cfg = () => settings();
-  const alpha = () => cfg().enable_alpha_syntax;
   const muriCount = () => muriReport().summary.muriCount;
 
   // 严格锁定预览舞台为 1:1 正方形（预留 16px 呼吸边距，随容器缩放自动取 min(w, h) 并居中）
@@ -411,14 +398,11 @@ export function RightPanel() {
               />
               <ToggleButton
                 label={t("player.muri")}
-                active={!alpha() && cfg().player.show_muri_overlay}
-                disabled={alpha()}
+                active={cfg().player.show_muri_overlay}
                 onPress={() => {
-                  if (!alpha()) {
-                    void patchSettings((s) => {
-                      s.player.show_muri_overlay = !s.player.show_muri_overlay;
-                    });
-                  }
+                  void patchSettings((s) => {
+                    s.player.show_muri_overlay = !s.player.show_muri_overlay;
+                  });
                 }}
               />
               <ToggleButton
@@ -439,7 +423,7 @@ export function RightPanel() {
               {
                 value: "muri",
                 label: t("inspector.muri"),
-                badge: !alpha() && muriCount() > 0 ? String(muriCount()) : undefined,
+                badge: muriCount() > 0 ? String(muriCount()) : undefined,
               },
             ]}
             value={inspectorTab()}

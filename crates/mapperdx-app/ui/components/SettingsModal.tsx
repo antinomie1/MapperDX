@@ -29,7 +29,6 @@ import {
 
 export function SettingsModal() {
   const cfg = () => settings();
-  const alpha = () => cfg().enable_alpha_syntax;
 
   return (
     <If when={settingsOpen()}>
@@ -105,8 +104,7 @@ export function SettingsModal() {
               />
               <SwitchRow
                 label={t("settings.autoMuri")}
-                checked={!alpha() && cfg().auto_muri_analysis}
-                disabled={alpha()}
+                checked={cfg().auto_muri_analysis}
                 onChange={(v) => {
                   void patchSettings((s) => {
                     s.auto_muri_analysis = v;
@@ -363,8 +361,7 @@ export function SettingsModal() {
               />
               <SwitchRow
                 label={t("settings.muriOverlay")}
-                checked={!alpha() && cfg().player.show_muri_overlay}
-                disabled={alpha()}
+                checked={cfg().player.show_muri_overlay}
                 onChange={(v) => {
                   void patchSettings((s) => {
                     s.player.show_muri_overlay = v;
@@ -473,18 +470,10 @@ export function SettingsModal() {
 
         <If when={settingsTab() === "muri"}>
           <View class="flex-col gap-4">
-            <If when={alpha()}>
-              <View class="p-3 rounded-[8px] bg-muted border border-border">
-                <Text class="text-[13px] text-muted-foreground">
-                  {t("muri.disabledAlpha")}
-                </Text>
-              </View>
-            </If>
             <SurfaceCard>
               <SwitchRow
                 label={t("settings.muriDynamic")}
                 checked={cfg().muri.enable_dynamic}
-                disabled={alpha()}
                 onChange={(v) => {
                   void patchSettings((s) => {
                     s.muri.enable_dynamic = v;
@@ -494,7 +483,6 @@ export function SettingsModal() {
               <SwitchRow
                 label={t("settings.muriWifiC")}
                 checked={cfg().muri.wifi_need_c}
-                disabled={alpha()}
                 onChange={(v) => {
                   void patchSettings((s) => {
                     s.muri.wifi_need_c = v;
@@ -508,7 +496,6 @@ export function SettingsModal() {
                 min={80}
                 max={300}
                 step={10}
-                disabled={alpha()}
                 onChange={(v) => {
                   void patchSettings((s) => {
                     s.muri.static_tap_on_slide_ms = v;
@@ -522,7 +509,6 @@ export function SettingsModal() {
                 min={60}
                 max={250}
                 step={10}
-                disabled={alpha()}
                 onChange={(v) => {
                   void patchSettings((s) => {
                     s.muri.slide_head_tap_ms = v;
@@ -536,7 +522,6 @@ export function SettingsModal() {
                 min={10}
                 max={60}
                 step={2}
-                disabled={alpha()}
                 onChange={(v) => {
                   void patchSettings((s) => {
                     s.muri.hand_radius_px = v;

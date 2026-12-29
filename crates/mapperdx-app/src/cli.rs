@@ -96,11 +96,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
         },
     );
     let stats = compute_stats(&parsed.chart, 1.0);
-    let muri = if enable_alpha {
-        None
-    } else {
-        Some(analyze_muri(&parsed.chart, &MuriConfig::default()))
-    };
+    let muri = analyze_muri(&parsed.chart, &MuriConfig::default());
 
     println!("曲目: {} - {} [{} Lv.{}]", doc.title, doc.artist, diff.label(), doc.slot(diff).level);
     println!(
@@ -119,11 +115,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
     for d in &parsed.diagnostics {
         println!("  [L{}:C{}] {}", d.span.line, d.span.col, d.message);
     }
-    if let Some(muri) = muri {
-        println!("{}", muri.format_text_report());
-    } else {
-        println!("无理分析: Alpha 模式下已禁用");
-    }
+    println!("{}", muri.format_text_report());
     ExitCode::SUCCESS
 }
 

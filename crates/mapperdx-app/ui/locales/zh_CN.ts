@@ -104,7 +104,6 @@ export const zhCN: Record<string, string> = {
   "diag.filterAll": "全部",
   "diag.filterSyntax": "语法",
   "diag.filterMuri": "无理",
-  "diag.alphaMuriDisabled": "Alpha 模式下无理检测已自动关闭",
   "diag.clean": "未发现语法或无理问题",
   "diag.syntax": "语法",
   "diag.muri": "无理",
@@ -211,7 +210,6 @@ export const zhCN: Record<string, string> = {
 
   // Muri
   "muri.run": "重新检测",
-  "muri.disabledAlpha": "Alpha 模式下无理检测已自动关闭",
   "muri.count": "无理",
   "muri.warning": "警告",
   "muri.clean": "未检出无理或警告",
