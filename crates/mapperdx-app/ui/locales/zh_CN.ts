@@ -311,7 +311,7 @@ export const zhCN: Record<string, string> = {
   "cover.exportBtn": "导出高清 PNG",
 
   // About
-  "about.description": "轻量、跨平台的 maimaiDX 谱面编辑器与实时预览播放器，桌面端与网页端共享核心与界面。",
+  "about.description": "跨平台的 maimaiDX 谱面编辑器与实时预览播放器。",
   "about.info": "项目信息",
   "about.repo": "GitHub 仓库",
 };

@@ -311,7 +311,7 @@ export const enUS: Record<string, string> = {
   "cover.exportBtn": "Export PNG",
 
   // About
-  "about.description": "A lightweight cross-platform maimaiDX chart editor and real-time preview player sharing one core and UI across desktop and web.",
+  "about.description": "A cross-platform maimaiDX chart editor.",
   "about.info": "Project Info",
   "about.repo": "GitHub Repository",
 };

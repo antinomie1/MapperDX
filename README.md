@@ -1,6 +1,15 @@
 # MapperDX
 
-基于 Rust 构建的跨平台 maimaiDX 谱面编辑器与实时预览工具。
+[![Rust 1.97+](https://img.shields.io/badge/Rust-1.97%2B-000000?logo=rust)](Cargo.toml)
+[![Cloudflare Pages 部署状态](https://github.com/antinomie1/MapperDX/actions/workflows/cloudflare-pages.yml/badge.svg?branch=main)](https://github.com/antinomie1/MapperDX/actions/workflows/cloudflare-pages.yml)
+
+MapperDX 是用 Rust 开发的 maimaiDX 谱面编辑器，可在桌面和浏览器中使用。支持 Simai 与 Alpha 语法、实时预览、无理检测和视频导出。
+
+[在线编辑器](https://editor.qzkago.com/)
+
+## 界面截图
+
+<a href="assets/screenshots/eureka-touch.png"><img src="assets/screenshots/eureka-touch.png" width="560" alt="MapperDX 编辑《Eureka [SP]》MASTER 谱面并实时预览"></a>
 
 ## 模块架构
 
