@@ -3,6 +3,7 @@
 //! 嵌入 `assets/fireworks/standard/emitters.json`（19 KB），以确定性 MT19937 粒子轨迹积分器
 //! 实时采样 `Rainbow` / `Ring` / `Star` / `Rays` 四个 GPU 材质批次，支持任意时间点无状态 seek 与离线导出。
 
+use std::cell::RefCell;
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
 
@@ -259,10 +260,7 @@ impl Gradient {
 #[derive(Debug)]
 struct Emitter {
     material: StandardFireworkMaterial,
-    delay: f64,
-    duration: f64,
-    rate: f64,
-    bursts: Vec<[f64; 2]>,
+    births: Vec<f64>,
     life: Curve,
     size: Curve,
     speed: Curve,
@@ -279,6 +277,31 @@ struct Emitter {
     exposure: f32,
 }
 
+struct CachedParticle {
+    emitter_idx: usize,
+    birth: f64,
+    rand_p: f64,
+    life: f64,
+    diam: f64,
+    cos_a: f64,
+    sin_a: f64,
+    rot: f64,
+    r0: f64,
+    speed: f64,
+    spin: f64,
+    /// `velocity_limit` 发射器的 120Hz 预积分位移表（O(1) 线性插值替代每帧重算 Hermite）
+    cum_dist: Vec<f64>,
+}
+
+struct CachedBurst {
+    seed: u32,
+    particles: Vec<CachedParticle>,
+}
+
+thread_local! {
+    static BURST_CACHE: RefCell<Option<CachedBurst>> = const { RefCell::new(None) };
+}
+
 fn emitters() -> &'static [Emitter] {
     static CACHE: OnceLock<Vec<Emitter>> = OnceLock::new();
     CACHE.get_or_init(|| {
@@ -293,12 +316,19 @@ fn emitters() -> &'static [Emitter] {
                     _ => StandardFireworkMaterial::Star,
                 };
                 let limit_velocity = r.velocity_limit.is_some();
+                let mut births = Vec::new();
+                for b in &r.bursts {
+                    for _ in 0..(b[1] as usize) {
+                        births.push(b[0] + r.delay);
+                    }
+                }
+                let rate_cnt = (r.rate * r.duration).round().max(0.0) as usize;
+                for c in 0..rate_cnt {
+                    births.push(c as f64 / r.rate + r.delay);
+                }
                 Emitter {
                     material,
-                    delay: r.delay,
-                    duration: r.duration,
-                    rate: r.rate,
-                    bursts: r.bursts,
+                    births,
                     life: Curve::from_opt(r.life),
                     size: Curve::from_opt(r.size),
                     speed: Curve::from_opt(r.speed),
@@ -317,6 +347,56 @@ fn emitters() -> &'static [Emitter] {
             })
             .collect()
     })
+}
+
+fn build_burst_particles(seed: u32, all_emitters: &[Emitter]) -> Vec<CachedParticle> {
+    let mut rng = Mt19937::new(seed);
+    let total: usize = all_emitters.iter().map(|e| e.births.len()).sum();
+    let mut particles = Vec::with_capacity(total);
+    for (emitter_idx, emitter) in all_emitters.iter().enumerate() {
+        for &birth in &emitter.births {
+            let rand_p = rng.next_f64();
+            let life = emitter.life.sample(0.0, rand_p);
+            let diam = emitter.size.sample(0.0, rng.next_f64()) * 100.0;
+            let angle = rng.next_f64() * TAU;
+            let rot = emitter.rotation.sample(0.0, rng.next_f64());
+            let r0 = emitter.radius * (1.0 - emitter.radius_thickness * rng.next_f64()) * 100.0;
+            let speed = emitter.speed.sample(0.0, rand_p) * 100.0;
+            let spin = emitter.angular_velocity.sample(0.0, rng.next_f64());
+
+            let cum_dist = if emitter.limit_velocity && life > 1e-6 {
+                let max_steps = ((life * VELOCITY_SAMPLE_RATE).ceil().max(0.0) as usize + 1).min(600);
+                let mut table = Vec::with_capacity(max_steps + 1);
+                let mut d = r0;
+                table.push(d);
+                for s in 0..max_steps {
+                    let st = (s as f64 + 0.5) / VELOCITY_SAMPLE_RATE;
+                    let lim = emitter.velocity_limit.sample(st / life, rand_p) * 100.0;
+                    d += speed.min(lim.max(0.0)) / VELOCITY_SAMPLE_RATE;
+                    table.push(d);
+                }
+                table
+            } else {
+                Vec::new()
+            };
+
+            particles.push(CachedParticle {
+                emitter_idx,
+                birth,
+                rand_p,
+                life,
+                diam,
+                cos_a: angle.cos(),
+                sin_a: angle.sin(),
+                rot,
+                r0,
+                speed,
+                spin,
+                cum_dist,
+            });
+        }
+    }
+    particles
 }
 
 /// 标准 MT19937（与 C++ `std::mt19937` 100% 比特一致）。
@@ -412,7 +492,6 @@ pub fn evaluate_standard_firework(
         ^ ((cx + LOGICAL_CANVAS_CENTER) as f64).to_bits().rotate_left(17)
         ^ ((cy + LOGICAL_CANVAS_CENTER) as f64).to_bits().rotate_left(37);
     let seed = (seed_bits ^ (seed_bits >> 32)) as u32;
-    let mut rng = Mt19937::new(seed);
 
     let all_emitters = emitters();
     let mut sprites = Vec::with_capacity(64);
@@ -420,63 +499,44 @@ pub fn evaluate_standard_firework(
     let clip_r = LOGICAL_CANVAS_CENTER; // 270.0
     let scale = (clip_r * 2.0) / 1000.0; // 0.54
 
-    for emitter in all_emitters {
-        let mut births = Vec::new();
-        for b in &emitter.bursts {
-            for _ in 0..(b[1] as usize) {
-                births.push(b[0]);
-            }
+    BURST_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.as_ref().is_none_or(|b| b.seed != seed) {
+            *guard = Some(CachedBurst {
+                seed,
+                particles: build_burst_particles(seed, all_emitters),
+            });
         }
-        let rate_cnt = (emitter.rate * emitter.duration).round().max(0.0) as usize;
-        for c in 0..rate_cnt {
-            births.push(c as f64 / emitter.rate);
-        }
-
-        for birth_raw in births {
-            let birth = birth_raw + emitter.delay;
-            let rand_p = rng.next_f64();
-            let life = emitter.life.sample(0.0, rand_p);
-            let diam = emitter.size.sample(0.0, rng.next_f64()) * 100.0;
-            let angle = rng.next_f64() * TAU;
-            let rot = emitter.rotation.sample(0.0, rng.next_f64());
-            let r0 = emitter.radius * (1.0 - emitter.radius_thickness * rng.next_f64()) * 100.0;
-            let speed = emitter.speed.sample(0.0, rand_p) * 100.0;
-            let spin = emitter.angular_velocity.sample(0.0, rng.next_f64());
-
-            let age = elapsed - birth;
-            if age < 0.0 || age >= life || life <= 1e-6 {
+        let burst = guard.as_ref().unwrap();
+        for p in &burst.particles {
+            let emitter = &all_emitters[p.emitter_idx];
+            let age = elapsed - p.birth;
+            if age < 0.0 || age >= p.life || p.life <= 1e-6 {
                 continue;
             }
-            let t01 = (age / life).clamp(0.0, 1.0);
-            let size_mul = emitter.size_curve.sample(t01, rand_p);
+            let t01 = (age / p.life).clamp(0.0, 1.0);
+            let size_mul = emitter.size_curve.sample(t01, p.rand_p);
             let mut color = emitter.color_hi.sample(t01);
             if emitter.color_random {
                 let lo = emitter.color_lo.sample(t01);
                 for c in 0..4 {
-                    color[c] = lo[c] + (color[c] - lo[c]) * rand_p as f32;
+                    color[c] = lo[c] + (color[c] - lo[c]) * p.rand_p as f32;
                 }
             }
             if size_mul <= 0.0 || color[3] <= 0.0 {
                 continue;
             }
 
-            let dist = if !emitter.limit_velocity {
-                r0 + speed * age
+            let dist = if p.cum_dist.len() < 2 {
+                p.r0 + p.speed * age
             } else {
-                let steps = (age * VELOCITY_SAMPLE_RATE).floor() as usize;
-                let frac = age * VELOCITY_SAMPLE_RATE - steps as f64;
-                let mut d = r0;
-                for s in 0..steps {
-                    let st = (s as f64 + 0.5) / VELOCITY_SAMPLE_RATE;
-                    let lim = emitter.velocity_limit.sample(st / life, rand_p) * 100.0;
-                    d += speed.min(lim.max(0.0)) / VELOCITY_SAMPLE_RATE;
-                }
-                let st_next = (steps as f64 + 0.5) / VELOCITY_SAMPLE_RATE;
-                let lim_next = emitter.velocity_limit.sample(st_next / life, rand_p) * 100.0;
-                d + (speed.min(lim_next.max(0.0)) / VELOCITY_SAMPLE_RATE) * frac
+                let f = age * VELOCITY_SAMPLE_RATE;
+                let idx = (f.floor() as usize).min(p.cum_dist.len() - 2);
+                let frac = f - idx as f64;
+                p.cum_dist[idx] + (p.cum_dist[idx + 1] - p.cum_dist[idx]) * frac
             };
 
-            let final_diam = (diam * size_mul) as f32;
+            let final_diam = (p.diam * size_mul) as f32;
             if emitter.material == StandardFireworkMaterial::Rainbow && burst_radius_logical <= 0.0
             {
                 burst_radius_logical = (final_diam * scale * 0.5).min(clip_r);
@@ -484,15 +544,15 @@ pub fn evaluate_standard_firework(
 
             sprites.push(StandardFireworkSprite {
                 material: emitter.material,
-                offset_x: (angle.cos() * dist) as f32 * scale,
-                offset_y: (-angle.sin() * dist) as f32 * scale,
+                offset_x: (p.cos_a * dist) as f32 * scale,
+                offset_y: (-p.sin_a * dist) as f32 * scale,
                 diameter: final_diam * scale,
-                rotation_rad: (rot + spin * age) as f32,
+                rotation_rad: (p.rot + p.spin * age) as f32,
                 exposure: emitter.exposure,
                 color,
             });
         }
-    }
+    });
 
     if sprites.is_empty() {
         return None;

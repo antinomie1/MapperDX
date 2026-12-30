@@ -1,7 +1,7 @@
 export type SidebarSection = "project" | "library" | "diagnostics" | "tools" | "media";
 export type BottomTab = "waveform" | "logs";
 export type InspectorTab = "stats" | "muri";
-export type SettingsTab = "general" | "player" | "audio" | "muri" | "export";
+export type SettingsTab = "general" | "player" | "audio" | "muri" | "export" | "about";
 
 export type SkinPreset = "Dx" | "Sd";
 export type JudgeLineStyle = "Default" | "SensorArea" | "Magical" | "Hidden";
@@ -117,7 +117,12 @@ export interface ChartMetadata {
 
 export interface DensityBucket {
   time_sec: number;
-  nps: number;
+  tap: number;
+  hold: number;
+  slide: number;
+  touch: number;
+  break_notes: number;
+  total: number;
 }
 
 export interface ChartStats {
@@ -133,6 +138,8 @@ export interface ChartStats {
   duration_sec: number;
   avg_nps: number;
   peak_nps: number;
+  min_bpm?: number;
+  max_bpm?: number;
   density_buckets: DensityBucket[];
 }
 
@@ -179,6 +186,7 @@ export interface BookmarkItem {
 export interface TimelineMeta {
   bpmPoints: [number, number][];
   noteTicks: [number, number][];
+  followSpans?: [number, number, number, number, number][];
   firstOffsetSec: number;
 }
 

@@ -72,6 +72,13 @@ fn vs_particle(@builtin(vertex_index) vid: u32, inst: ParticleIn) -> ParticleOut
 // 彩虹射线与半调网点片段着色器
 @fragment
 fn fs_rainbow(in: ParticleOut) -> @location(0) vec4<f32> {
+    let v1 = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+    let d_uv = length(v1 - vec2<f32>(0.5));
+    let burst_d = distance(in.logical_pos, u.center_clip.xy);
+    if (d_uv > 0.5 || (u.fade_mat.y > 0.0 && burst_d >= u.fade_mat.y)) {
+        discard;
+    }
+
     let cb0_4 = vec4<f32>(9.0, 5.0, 3.0, 0.0);
     let cb0_5 = vec4<f32>(0.5, 0.5, 0.5, 1.0);
     let cb0_6 = vec4<f32>(0.92941183, 0.22745100, 0.61176473, 1.0);
@@ -82,7 +89,6 @@ fn fs_rainbow(in: ParticleOut) -> @location(0) vec4<f32> {
     let cb0_11 = vec4<f32>(0.20000000, 0.40000001, 0.66000003, 0.0);
 
     let anim_t = u.vp.w;
-    let v1 = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
 
     // patternRect: width = clipRadius * 4.0 (2:1 aspect), height = clipRadius * 2.0, centered at (0,0)
     let clip_r = max(u.center_clip.z, 1.0);
@@ -157,7 +163,6 @@ fn fs_rainbow(in: ParticleOut) -> @location(0) vec4<f32> {
     let inv_a = 1.0 - v5.w;
     let wave_off = inv_a * 2.0;
     let rad_fade_in = clamp(inv_a / cb0_11.x, 0.0, 1.0);
-    let d_uv = length(v1 - vec2<f32>(0.5));
     let phase = fract(d_uv * 4.0 - wave_off);
 
     let e0 = phase * phase * 1.125 + 0.1;
@@ -179,15 +184,15 @@ fn fs_rainbow(in: ParticleOut) -> @location(0) vec4<f32> {
 
     let a0 = clamp((d_uv - rad_fade_in) * -3.0 - 0.5, 0.0, 1.0);
     let a1 = clamp((clamp(v5.w / cb0_11.y, 0.0, 1.0) + d_uv) * 2.0 - 1.0, 0.0, 1.0);
-    let in_disc = step(d_uv, 0.5);
-
-    let burst_d = distance(in.logical_pos, u.center_clip.xy);
     let burst_edge = select(
         0.0,
         1.0 - smoothstep(u.fade_mat.x, u.fade_mat.y, burst_d),
         u.fade_mat.y > 0.0,
     );
-    let out_a = a0 * a1 * in_disc * sector_alpha * burst_edge * 0.75;
+    let out_a = a0 * a1 * sector_alpha * burst_edge * 0.75;
+    if (out_a <= 0.001) {
+        discard;
+    }
     return vec4<f32>(rgb * out_a, out_a);
 }
 
@@ -195,13 +200,16 @@ fn fs_rainbow(in: ParticleOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_sprite(in: ParticleOut) -> @location(0) vec4<f32> {
     let tex = textureSample(src_tex, fw_sampler, in.uv);
+    let alpha = tex.a * in.tint.a;
+    if (alpha <= 0.001) {
+        discard;
+    }
     var rgb = tex.rgb / max(tex.a, 0.00001);
     if (in.mat_kind > 2.5 && in.mat_kind < 3.5) {
         let second = textureSample(col_tex, fw_sampler, in.uv);
         rgb *= second.rgb / max(second.a, 0.00001);
     }
     rgb *= exp2(in.exposure) * in.tint.rgb;
-    let alpha = tex.a * in.tint.a;
     let coverage = clamp(max(rgb.r, max(rgb.g, rgb.b)) * alpha, 0.0, 1.0);
     return vec4<f32>(rgb * alpha, coverage);
 }

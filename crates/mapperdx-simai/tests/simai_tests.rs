@@ -315,7 +315,7 @@ fn pad_id_dense_roundtrip() {
 }
 
 #[test]
-fn miacode_authoring_transforms_and_bookmarks() {
+fn authoring_transforms_and_bookmarks() {
     use mapperdx_simai::{
         auto_complete_durations, extract_bookmarks, normalize_chart_text, normalize_fullwidth,
         reset_to_lane_one, selection_beat_summary,

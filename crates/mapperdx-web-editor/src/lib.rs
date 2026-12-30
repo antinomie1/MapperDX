@@ -16,8 +16,8 @@ use mapperdx_player::{
 };
 use mapperdx_simai::{
     Chart, ChartBookmark, ChartStats, DiagnosticSeverity, Difficulty, MaidataDocument, MirrorAxis,
-    NoteKind, ParseOptions, auto_complete_durations, build_sfx_events, compute_stats,
-    cursor_to_time, extract_bookmarks, mirror_chart_text, normalize_chart_text,
+    NoteKind, ParseOptions, auto_complete_durations, build_sfx_events, collect_follow_spans,
+    compute_stats, cursor_to_time, extract_bookmarks, mirror_chart_text, normalize_chart_text,
     normalize_fullwidth, parse_chart, reset_to_lane_one, rotate_chart_text,
     selection_beat_summary, strip_alpha_syntax, time_to_cursor,
 };
@@ -251,80 +251,69 @@ pub struct WebCanvasPlayer {
     uploaded_custom_rev: u64,
 }
 
-#[cfg(target_arch = "wasm32")]
-async fn init_web_canvas_wgpu(
-    canvas: HtmlCanvasElement,
-    width: u32,
-    height: u32,
-) -> Result<(wgpu::Surface<'static>, wgpu::Device, wgpu::Queue, wgpu::SurfaceConfiguration), JsValue> {
-    let instance = wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    })
-    .await;
-
-    let surface = instance
-        .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
-        .map_err(|e| JsValue::from_str(&format!("创建 Canvas Surface 失败: {e}")))?;
-
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        })
-        .await
-        .map_err(|e| JsValue::from_str(&format!("未找到可用 WebGPU / WebGL2 适配器: {e}")))?;
-
-    let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: Some("mapperdx-web-editor-device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: limits,
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| JsValue::from_str(&format!("请求 GPU 设备失败: {e}")))?;
-
-    let caps = surface.get_capabilities(&adapter);
-    let format = caps
-        .formats
-        .iter()
-        .copied()
-        .find(|f| !f.is_srgb())
-        .or_else(|| caps.formats.first().copied())
-        .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
-
-    let surface_config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format,
-        color_space: wgpu::SurfaceColorSpace::Auto,
-        width: width.max(16),
-        height: height.max(16),
-        present_mode: wgpu::PresentMode::AutoVsync,
-        desired_maximum_frame_latency: 2,
-        alpha_mode: caps
-            .alpha_modes
-            .first()
-            .copied()
-            .unwrap_or(wgpu::CompositeAlphaMode::Auto),
-        view_formats: vec![],
-    };
-    surface.configure(&device, &surface_config);
-    Ok((surface, device, queue, surface_config))
-}
-
 #[wasm_bindgen]
 impl WebCanvasPlayer {
     #[cfg(target_arch = "wasm32")]
     pub async fn create(canvas: HtmlCanvasElement) -> Result<WebCanvasPlayer, JsValue> {
         let width = canvas.width().max(16);
         let height = canvas.height().max(16);
-        let (surface, device, queue, surface_config) =
-            init_web_canvas_wgpu(canvas, width, height).await?;
-        let format = surface_config.format;
+
+        let instance = wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        })
+        .await;
+
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+            .map_err(|e| JsValue::from_str(&format!("创建 Canvas Surface 失败: {e}")))?;
+
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|e| JsValue::from_str(&format!("未找到可用 WebGPU / WebGL2 适配器: {e}")))?;
+
+        let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("mapperdx-web-editor-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: limits,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| JsValue::from_str(&format!("请求 GPU 设备失败: {e}")))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .or_else(|| caps.formats.first().copied())
+            .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
+
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: width.max(16),
+            height: height.max(16),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            view_formats: vec![],
+        };
+        surface.configure(&device, &surface_config);
 
         let shared = Arc::clone(&global_state().lock().render_shared);
         let (atlas, atlas_rev) = {
@@ -554,6 +543,7 @@ struct MuriReportDto {
 struct TimelineMetaDto {
     bpm_points: Vec<[f64; 2]>,
     note_ticks: Vec<[f32; 2]>,
+    follow_spans: Vec<[f64; 5]>,
     first_offset_sec: f64,
 }
 
@@ -586,8 +576,8 @@ fn default_settings_json() -> Value {
         "custom_sfx_dir": null,
         "player": serde_json::to_value(PlayerConfig::default()).unwrap_or(json!({})),
         "audio": {
-            "bgm_volume": 0.8,
-            "sfx_volume": 0.75,
+            "bgm_volume": 0.30,
+            "sfx_volume": 0.30,
             "offset_ms": 0.0,
             "playback_rate": 1.0,
             "muted": false
@@ -604,8 +594,8 @@ fn default_settings_json() -> Value {
             "bitrate_kbps": null,
             "start_sec": 0.0,
             "end_sec": null,
-            "bgm_volume": 0.85,
-            "sfx_volume": 0.75,
+            "bgm_volume": 0.30,
+            "sfx_volume": 0.30,
             "hw_decode_pv": true,
             "pv_video_path": null,
             "bg_image_path": null,
@@ -616,7 +606,7 @@ fn default_settings_json() -> Value {
     })
 }
 
-fn build_timeline_meta(chart: &Chart) -> TimelineMetaDto {
+fn build_timeline_meta(text: &str, chart: &Chart) -> TimelineMetaDto {
     let mut bpm_points = Vec::with_capacity(chart.bpm_changes.len().max(1));
     for bc in &chart.bpm_changes {
         bpm_points.push([bc.time_sec, bc.bpm]);
@@ -642,6 +632,7 @@ fn build_timeline_meta(chart: &Chart) -> TimelineMetaDto {
     TimelineMetaDto {
         bpm_points,
         note_ticks,
+        follow_spans: collect_follow_spans(text, chart),
         first_offset_sec: chart.first_offset_sec,
     }
 }
@@ -710,7 +701,7 @@ impl WebEditorState {
         let parsed = parse_chart("", ParseOptions::default());
         let stats = compute_stats(&parsed.chart, 1.0);
         let bookmarks = extract_bookmarks("", &parsed.chart);
-        let timeline = build_timeline_meta(&parsed.chart);
+        let timeline = build_timeline_meta("", &parsed.chart);
         let prepared = Arc::new(PreparedChart::new(parsed.chart));
         let empty_atlas = Arc::new(SkinAtlas::from_memory(SkinPreset::Dx, &HashMap::new()));
         let player_config = PlayerConfig::default();
@@ -855,7 +846,7 @@ impl WebEditorState {
         self.syntax_diags = parsed.diagnostics;
         self.stats = compute_stats(&parsed.chart, 1.0);
         self.bookmarks = extract_bookmarks(&self.chart_text, &parsed.chart);
-        self.timeline = build_timeline_meta(&parsed.chart);
+        self.timeline = build_timeline_meta(&self.chart_text, &parsed.chart);
         self.duration_sec = parsed.chart.duration_sec.max(self.audio_duration_sec).max(4.0);
 
         if run_muri {
@@ -973,9 +964,6 @@ impl WebEditorState {
             "coverPath": self.cover_name,
             "encoderProbe": {
                 "ffmpeg_available": false,
-                "linked_available": false,
-                "binary_available": false,
-                "backend": "web",
                 "hwaccels": [],
                 "encoders": []
             },
@@ -1514,218 +1502,6 @@ pub fn web_editor_serialize_maidata() -> String {
 pub fn web_editor_export_plain_text() -> String {
     let st = global_state().lock();
     strip_alpha_syntax(&st.chart_text)
-}
-
-#[wasm_bindgen]
-pub struct WebVideoExporter {
-    gpu: Option<WebVideoGpu>,
-    cpu: Option<CpuChartRenderer>,
-    prepared: Arc<PreparedChart>,
-    cfg: PlayerConfig,
-    muri: Option<Arc<MuriReport>>,
-    width: u32,
-    height: u32,
-    rgba_buf: Vec<u8>,
-}
-
-struct WebVideoGpu {
-    surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    surface_config: wgpu::SurfaceConfiguration,
-    renderer: WgpuChartRenderer,
-}
-
-#[wasm_bindgen]
-impl WebVideoExporter {
-    #[cfg(target_arch = "wasm32")]
-    pub async fn create_gpu(
-        canvas: HtmlCanvasElement,
-        width: u32,
-        height: u32,
-    ) -> Result<WebVideoExporter, JsValue> {
-        let w = (width.clamp(256, 3840) / 2) * 2;
-        let h = (height.clamp(256, 3840) / 2) * 2;
-        canvas.set_width(w);
-        canvas.set_height(h);
-
-        let (surface, device, queue, surface_config) = init_web_canvas_wgpu(canvas, w, h).await?;
-        let format = surface_config.format;
-
-        let (prepared, cfg, muri, atlas, bg_img, custom_imgs) = {
-            let st = global_state().lock();
-            let sh = st.render_shared.lock();
-            (
-                Arc::clone(&sh.prepared),
-                sh.player_config.clone(),
-                if sh.player_config.show_muri_overlay {
-                    sh.muri_report.clone()
-                } else {
-                    None
-                },
-                Arc::clone(&sh.atlas),
-                sh.bg_image.as_ref().map(|(_, b)| Arc::clone(b)),
-                sh.custom_images.clone(),
-            )
-        };
-
-        let mut renderer = WgpuChartRenderer::new(&device, &queue, format, atlas);
-        if let Some(bg) = bg_img.as_deref() {
-            renderer.set_background(&device, &queue, Some(bg));
-        }
-        for (rel, bytes) in &custom_imgs {
-            renderer.register_custom_image_bytes(&device, &queue, rel, bytes);
-        }
-
-        Ok(Self {
-            gpu: Some(WebVideoGpu {
-                surface,
-                device,
-                queue,
-                surface_config,
-                renderer,
-            }),
-            cpu: None,
-            prepared,
-            cfg,
-            muri,
-            width: w,
-            height: h,
-            rgba_buf: Vec::new(),
-        })
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub async fn create_gpu(
-        _canvas: HtmlCanvasElement,
-        _width: u32,
-        _height: u32,
-    ) -> Result<WebVideoExporter, JsValue> {
-        Err(JsValue::from_str("WebVideoExporter GPU 模式仅运行在 wasm32 浏览器环境"))
-    }
-
-    pub fn create_cpu(width: u32, height: u32) -> WebVideoExporter {
-        let w = (width.clamp(256, 3840) / 2) * 2;
-        let h = (height.clamp(256, 3840) / 2) * 2;
-        let (prepared, cfg, muri, atlas) = {
-            let st = global_state().lock();
-            let sh = st.render_shared.lock();
-            (
-                Arc::clone(&sh.prepared),
-                sh.player_config.clone(),
-                if sh.player_config.show_muri_overlay {
-                    sh.muri_report.clone()
-                } else {
-                    None
-                },
-                Arc::clone(&sh.atlas),
-            )
-        };
-        Self {
-            gpu: None,
-            cpu: Some(CpuChartRenderer::new(atlas)),
-            prepared,
-            cfg,
-            muri,
-            width: w,
-            height: h,
-            rgba_buf: Vec::with_capacity((w * h * 4) as usize),
-        }
-    }
-
-    pub fn is_gpu(&self) -> bool {
-        self.gpu.is_some()
-    }
-
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    pub fn set_background_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) {
-        let expected = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
-        if expected == 0 || rgba.len() < expected {
-            return;
-        }
-        if let Some(gpu) = self.gpu.as_mut() {
-            let img = BackgroundImage {
-                width,
-                height,
-                rgba: rgba[..expected].to_vec(),
-            };
-            gpu.renderer
-                .set_background(&gpu.device, &gpu.queue, Some(&img));
-        }
-    }
-
-    pub fn render_frame(&mut self, time_sec: f64) -> Result<(), JsValue> {
-        let Some(gpu) = self.gpu.as_mut() else {
-            return Err(JsValue::from_str("当前导出器为 CPU 模式，请调用 render_frame_rgba"));
-        };
-        let frame = match gpu.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) => f,
-            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                gpu.surface.configure(&gpu.device, &gpu.surface_config);
-                f
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                gpu.surface.configure(&gpu.device, &gpu.surface_config);
-                match gpu.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(f)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-                    _ => return Err(JsValue::from_str("重建导出 Canvas Surface 失败")),
-                }
-            }
-            _ => return Err(JsValue::from_str("无法获取导出 Canvas 纹理帧")),
-        };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("mapperdx-web-export-encoder"),
-            });
-        let scene = evaluate_scene(
-            &self.prepared,
-            time_sec,
-            &self.cfg,
-            self.muri.as_deref(),
-            None,
-        );
-        gpu.renderer.render(
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            &view,
-            gpu.surface_config.width,
-            gpu.surface_config.height,
-            &scene,
-        );
-        gpu.queue.submit(Some(encoder.finish()));
-        gpu.queue.present(frame);
-        Ok(())
-    }
-
-    pub fn render_frame_rgba(&mut self, time_sec: f64) -> Vec<u8> {
-        let scene = evaluate_scene(
-            &self.prepared,
-            time_sec,
-            &self.cfg,
-            self.muri.as_deref(),
-            None,
-        );
-        if let Some(cpu) = self.cpu.as_ref() {
-            cpu.render_to_rgba(self.width, self.height, &scene, &mut self.rgba_buf);
-            return self.rgba_buf.clone();
-        }
-        Vec::new()
-    }
 }
 
 #[wasm_bindgen]

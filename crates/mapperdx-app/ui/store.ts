@@ -1,4 +1,4 @@
-import { batch, host, platform, signal } from "nsh";
+import { batch, computed, host, platform, signal } from "nsh";
 import { FileDialog } from "nsh/desktop";
 
 export const isWeb = platform.os === "web";
@@ -94,8 +94,8 @@ const DEFAULT_SETTINGS: AppSettings = {
     enable_alpha_effects: false,
   },
   audio: {
-    bgm_volume: 0.8,
-    sfx_volume: 0.75,
+    bgm_volume: 0.30,
+    sfx_volume: 0.30,
     offset_ms: 0,
     playback_rate: 1.0,
     muted: false,
@@ -125,8 +125,8 @@ const DEFAULT_SETTINGS: AppSettings = {
     bitrate_kbps: null,
     start_sec: 0,
     end_sec: null,
-    bgm_volume: 0.85,
-    sfx_volume: 0.75,
+    bgm_volume: 0.30,
+    sfx_volume: 0.30,
     hw_decode_pv: true,
     pv_video_path: null,
     bg_image_path: null,
@@ -196,9 +196,46 @@ export const libraryQuery = signal("");
 export const playheadSec = signal(0);
 export const durationSec = signal(4);
 export const isPlaying = signal(false);
+export const followEnabled = signal(false);
 export const loopRange = signal<[number, number] | null>(null);
 export const timelineZoom = signal(1);
 export const timelineViewStart = signal(0);
+
+export interface FollowRange {
+  startLine: number;
+  startCol: number;
+  endLine: number;
+  endCol: number;
+}
+
+/** 播放或定位时二分查找此刻对应的谱面源码区间（0-based）。 */
+export const activeFollowRange = computed<FollowRange | null>(() => {
+  if (!followEnabled() && !isPlaying()) return null;
+  const spans = timelineMeta().followSpans;
+  if (!spans || spans.length === 0) return null;
+  const t = playheadSec();
+  if (t + 0.01 < spans[0][0]) return null;
+  let lo = 0;
+  let hi = spans.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (spans[mid][0] <= t + 0.01) lo = mid + 1;
+    else hi = mid;
+  }
+  const idx = lo - 1;
+  if (idx < 0) return null;
+  const s = spans[idx];
+  return {
+    startLine: s[1],
+    startCol: s[2],
+    endLine: s[3],
+    endCol: s[4],
+  };
+});
+
+export async function openExternalUrl(url: string): Promise<void> {
+  await host.call("app.openUrl", { url });
+}
 
 export const cursorLine = signal(1);
 export const cursorCol = signal(1);
@@ -263,6 +300,7 @@ function applyInitPayload(p: InitPayload): void {
     waveform.set(p.waveform);
     playheadSec.set(p.playheadSec);
     isPlaying.set(p.isPlaying);
+    followEnabled.set(p.isPlaying);
     loopRange.set(p.loopRange);
     timelineViewStart.set(0);
     timelineZoom.set(1);
@@ -293,6 +331,7 @@ export async function bootStore(): Promise<void> {
     batch(() => {
       playheadSec.set(d.playheadSec);
       isPlaying.set(d.isPlaying);
+      if (d.isPlaying) followEnabled.set(true);
       if (d.durationSec > 0) durationSec.set(d.durationSec);
     });
   });
@@ -499,6 +538,7 @@ export async function togglePlay(): Promise<void> {
   };
   batch(() => {
     isPlaying.set(res.isPlaying);
+    followEnabled.set(true);
     playheadSec.set(res.playheadSec);
   });
 }
@@ -510,13 +550,17 @@ export async function stopPlay(): Promise<void> {
   };
   batch(() => {
     isPlaying.set(res.isPlaying);
+    followEnabled.set(false);
     playheadSec.set(res.playheadSec);
   });
 }
 
 export async function seekTo(sec: number): Promise<void> {
   const clamped = Math.max(0, Math.min(durationSec(), sec));
-  playheadSec.set(clamped);
+  batch(() => {
+    playheadSec.set(clamped);
+    followEnabled.set(true);
+  });
   const res = (await host.call("playback.seek", { sec: clamped })) as {
     playheadSec: number;
   };
@@ -524,6 +568,7 @@ export async function seekTo(sec: number): Promise<void> {
 }
 
 export async function stepBeat(deltaBeats: number): Promise<void> {
+  followEnabled.set(true);
   const res = (await host.call("playback.stepBeat", { deltaBeats })) as {
     playheadSec: number;
   };
@@ -760,11 +805,6 @@ export async function pickCustomSfxFolder(): Promise<void> {
 }
 
 export async function startVideoExportDialog(): Promise<void> {
-  if (isWeb) {
-    exportOpen.set(true);
-    await host.call("export.start", {});
-    return;
-  }
   const codec = settings().export.codec;
   const ext = codec === "Vp9" ? "webm" : codec === "Gif" ? "gif" : "mp4";
   const path = await FileDialog.saveFile({
@@ -782,14 +822,6 @@ export async function cancelVideoExport(): Promise<void> {
 
 export async function exportWavDialog(): Promise<void> {
   const base = (metadata().title.trim() || "chart").replace(/[\\/:*?"<>|]/g, "_");
-  if (isWeb) {
-    const res = (await host.call("export.audioWav", {
-      fileName: `${base}_mix.wav`,
-    })) as { ok?: boolean; error?: string; log?: LogEntry };
-    appendLog(res?.log);
-    showToast(res?.ok ? `${base}_mix.wav` : (res?.error ?? "Failed"));
-    return;
-  }
   const path = await FileDialog.saveFile({
     fileName: `${base}_mix.wav`,
     filters: [{ name: "WAV", extensions: ["wav"] }],

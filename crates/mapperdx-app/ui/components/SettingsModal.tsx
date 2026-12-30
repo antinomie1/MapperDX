@@ -2,7 +2,7 @@ import { Text, View } from "nsh";
 import { t } from "../i18n";
 import {
   fileBaseName,
-  isWeb,
+  openExternalUrl,
   patchSettings,
   pickCustomSfxFolder,
   pickCustomSkinFolder,
@@ -47,6 +47,7 @@ export function SettingsModal() {
               { value: "audio", label: t("settings.tab.audio") },
               { value: "muri", label: t("settings.tab.muri") },
               { value: "export", label: t("settings.tab.export") },
+              { value: "about", label: t("settings.tab.about") },
             ]}
             value={settingsTab()}
             onChange={(v) => settingsTab.set(v)}
@@ -535,55 +536,92 @@ export function SettingsModal() {
         </If>
 
         <If when={settingsTab() === "export"}>
-          <If
-            when={!isWeb}
-            else={
-              <SurfaceCard>
-                <Text class="text-[13px] text-muted-foreground">
-                  {t("settings.webExportHint")}
+          <View class="flex-col gap-4">
+            <View class="flex-col gap-2">
+              <SectionHeader title={t("settings.ffmpegBackend")} />
+              <SegmentedControl<FfmpegBackend>
+                value={cfg().export.ffmpeg_backend ?? "Auto"}
+                options={[
+                  { value: "Auto", label: t("settings.ffmpegBackend.auto") },
+                  { value: "Linked", label: t("settings.ffmpegBackend.linked") },
+                  { value: "Binary", label: t("settings.ffmpegBackend.binary") },
+                ]}
+                onChange={(v) => {
+                  void patchSettings((s) => {
+                    s.export.ffmpeg_backend = v;
+                  });
+                }}
+              />
+            </View>
+            <SurfaceCard>
+              <FieldRow
+                label={t("settings.ffmpegPath")}
+                value={cfg().export.ffmpeg_bin}
+                onChange={(v) => {
+                  void patchSettings((s) => {
+                    s.export.ffmpeg_bin = v;
+                  });
+                }}
+              />
+              <SwitchRow
+                label={t("export.hwDecode")}
+                checked={cfg().export.hw_decode_pv}
+                onChange={(v) => {
+                  void patchSettings((s) => {
+                    s.export.hw_decode_pv = v;
+                  });
+                }}
+              />
+            </SurfaceCard>
+          </View>
+        </If>
+
+        <If when={settingsTab() === "about"}>
+          <View class="flex-col gap-4">
+            <SurfaceCard class="gap-2">
+              <View class="flex-row items-baseline justify-between">
+                <Text class="text-[20px] font-bold tracking-tight text-foreground">
+                  MapperDX
                 </Text>
-              </SurfaceCard>
-            }
-          >
-            <View class="flex-col gap-4">
-              <View class="flex-col gap-2">
-                <SectionHeader title={t("settings.ffmpegBackend")} />
-                <SegmentedControl<FfmpegBackend>
-                  value={cfg().export.ffmpeg_backend ?? "Auto"}
-                  options={[
-                    { value: "Auto", label: t("settings.ffmpegBackend.auto") },
-                    { value: "Linked", label: t("settings.ffmpegBackend.linked") },
-                    { value: "Binary", label: t("settings.ffmpegBackend.binary") },
-                  ]}
-                  onChange={(v) => {
-                    void patchSettings((s) => {
-                      s.export.ffmpeg_backend = v;
-                    });
-                  }}
-                />
+                <Text class="text-[12px] font-mono text-muted-foreground">
+                  v0.1.0
+                </Text>
               </View>
-              <SurfaceCard>
-                <FieldRow
-                  label={t("settings.ffmpegPath")}
-                  value={cfg().export.ffmpeg_bin}
-                  onChange={(v) => {
-                    void patchSettings((s) => {
-                      s.export.ffmpeg_bin = v;
-                    });
-                  }}
-                />
-                <SwitchRow
-                  label={t("export.hwDecode")}
-                  checked={cfg().export.hw_decode_pv}
-                  onChange={(v) => {
-                    void patchSettings((s) => {
-                      s.export.hw_decode_pv = v;
-                    });
-                  }}
-                />
+              <Text class="text-[13px] text-muted-foreground">
+                {t("about.description")}
+              </Text>
+            </SurfaceCard>
+
+            <View class="flex-col gap-2">
+              <SectionHeader title={t("about.info")} />
+              <SurfaceCard class="gap-2.5">
+                <View class="flex-row items-center justify-between">
+                  <Text class="text-[13px] text-muted-foreground">{t("about.author")}</Text>
+                  <Text class="text-[13px] font-mono text-foreground">antinomie1</Text>
+                </View>
+                <View class="flex-row items-center justify-between">
+                  <Text class="text-[13px] text-muted-foreground">{t("about.license")}</Text>
+                  <Text class="text-[13px] font-mono text-foreground">GPL-3.0</Text>
+                </View>
+                <View class="flex-row items-center justify-between">
+                  <Text class="text-[13px] text-muted-foreground">{t("about.stack")}</Text>
+                  <Text class="text-[13px] font-mono text-foreground">Rust · nsh · wgpu</Text>
+                </View>
+                <View class="flex-row items-center justify-between pt-1 border-t border-border">
+                  <Text class="text-[13px] text-muted-foreground">{t("about.repo")}</Text>
+                  <ActionButton
+                    size="sm"
+                    variant="tonal"
+                    icon="github"
+                    label="antinomie1/MapperDX"
+                    onPress={() => {
+                      void openExternalUrl("https://github.com/antinomie1/MapperDX");
+                    }}
+                  />
+                </View>
               </SurfaceCard>
             </View>
-          </If>
+          </View>
         </If>
       </ModalShell>
     </If>

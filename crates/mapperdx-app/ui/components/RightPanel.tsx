@@ -72,23 +72,74 @@ function DensityChart() {
 
         if (!buckets || buckets.length === 0) return;
 
-        let maxNps = 1;
-        for (let i = 0; i < buckets.length; i++) {
-          if (buckets[i].nps > maxNps) maxNps = buckets[i].nps;
-        }
         const padX = 8;
-        const padY = 8;
+        const padY = 10;
         const innerW = Math.max(1, w - padX * 2);
         const innerH = Math.max(1, h - padY * 2);
-        const barW = Math.max(2, innerW / buckets.length - 1.5);
+        const baseY = h - padY;
 
-        cx.fillStyle = pal.waveEdge;
+        let maxTotal = 1;
         for (let i = 0; i < buckets.length; i++) {
-          const frac = buckets[i].nps / maxNps;
-          const bh = Math.max(2, frac * innerH);
-          const x = padX + (i / buckets.length) * innerW;
-          cx.fillRect(x, h - padY - bh, barW, bh);
+          const val = Number(buckets[i].total ?? 0);
+          if (val > maxTotal) maxTotal = val;
         }
+
+        // 参考底线与中线
+        cx.strokeStyle = pal.axis;
+        cx.lineWidth = 1;
+        cx.beginPath();
+        cx.moveTo(padX, baseY);
+        cx.lineTo(w - padX, baseY);
+        cx.stroke();
+
+        cx.strokeStyle = pal.gridBeat;
+        cx.beginPath();
+        cx.moveTo(padX, padY + innerH * 0.5);
+        cx.lineTo(w - padX, padY + innerH * 0.5);
+        cx.stroke();
+
+        const n = buckets.length;
+        const pts: [number, number][] = [];
+        for (let i = 0; i < n; i++) {
+          const val = Math.max(0, Number(buckets[i].total ?? 0));
+          const x = n === 1 ? padX + innerW * 0.5 : padX + (i / (n - 1)) * innerW;
+          const y = baseY - (val / maxTotal) * innerH;
+          pts.push([x, y]);
+        }
+
+        // 柔和面积填充
+        cx.fillStyle = pal.waveCore;
+        cx.beginPath();
+        cx.moveTo(pts[0][0], baseY);
+        cx.lineTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) {
+          const prev = pts[i - 1];
+          const cur = pts[i];
+          const mx = (prev[0] + cur[0]) * 0.5;
+          cx.bezierCurveTo(mx, prev[1], mx, cur[1], cur[0], cur[1]);
+        }
+        cx.lineTo(pts[pts.length - 1][0], baseY);
+        cx.closePath();
+        cx.fill();
+
+        // 平滑密度主曲线
+        cx.strokeStyle = pal.waveEdge;
+        cx.lineWidth = 1.6;
+        cx.lineJoin = "round";
+        cx.beginPath();
+        cx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) {
+          const prev = pts[i - 1];
+          const cur = pts[i];
+          const mx = (prev[0] + cur[0]) * 0.5;
+          cx.bezierCurveTo(mx, prev[1], mx, cur[1], cur[0], cur[1]);
+        }
+        cx.stroke();
+
+        // 峰值标签
+        cx.fillStyle = pal.muted;
+        cx.font = "10px monospace";
+        cx.fillText(`${maxTotal}`, padX + 2, padY + 9);
       }}
     />
   );

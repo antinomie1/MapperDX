@@ -1,146 +1,12 @@
-//! 真实街机打击音 WAV 加载（自动定位 `assets/SFX` 并支持用户目录覆盖）、K 加权响度归一化与高精度离线混音。
+//! 真实街机打击音 WAV 加载（自动定位 `assets/SFX` 并支持用户目录覆盖）与高精度离线混音。
+//!
+//! 打击音保持原始电平不做额外归一化。
 
-use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
 pub use mapperdx_simai::sfx::{SfxEvent, SfxKind, build_sfx_events};
 
 use crate::decode::{AudioTrack, DEFAULT_SAMPLE_RATE, decode_audio_file};
-
-/// 目标 K 加权 75ms 瞬时响度（`-13.5 dBFS`），与网页端 `computeSfxNormGain` 保持一致。
-const SFX_TARGET_K_RMS: f64 = 0.211_348_903_983_664_65;
-const SFX_LOUDNESS_WINDOW_SEC: f64 = 0.075;
-const SFX_NORM_GAIN_MIN: f64 = 0.25;
-const SFX_NORM_GAIN_MAX: f64 = 2.0;
-
-#[derive(Clone, Copy)]
-struct Biquad {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-    x1: f64,
-    x2: f64,
-    y1: f64,
-    y2: f64,
-}
-
-impl Biquad {
-    fn k_shelf(sample_rate: f64) -> Self {
-        let db = 3.999_843_853_973_347_f64;
-        let f0 = 1_681.974_450_955_533_f64;
-        let q = 0.707_175_236_955_419_6_f64;
-        let k = (PI * f0 / sample_rate).tan();
-        let vh = 10.0_f64.powf(db / 20.0);
-        let vb = vh.powf(0.499_666_774_154_541_6);
-        let a0 = 1.0 + k / q + k * k;
-        Self {
-            b0: (vh + vb * k / q + k * k) / a0,
-            b1: 2.0 * (k * k - vh) / a0,
-            b2: (vh - vb * k / q + k * k) / a0,
-            a1: 2.0 * (k * k - 1.0) / a0,
-            a2: (1.0 - k / q + k * k) / a0,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
-        }
-    }
-
-    fn k_highpass(sample_rate: f64) -> Self {
-        let f0 = 38.135_470_876_024_44_f64;
-        let q = 0.500_327_037_323_877_3_f64;
-        let k = (PI * f0 / sample_rate).tan();
-        let a0 = 1.0 + k / q + k * k;
-        Self {
-            b0: 1.0 / a0,
-            b1: -2.0 / a0,
-            b2: 1.0 / a0,
-            a1: 2.0 * (k * k - 1.0) / a0,
-            a2: (1.0 - k / q + k * k) / a0,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
-        }
-    }
-
-    #[inline]
-    fn process(&mut self, x0: f64) -> f64 {
-        let y0 = self.b0 * x0 + self.b1 * self.x1 + self.b2 * self.x2
-            - self.a1 * self.y1
-            - self.a2 * self.y2;
-        self.x2 = self.x1;
-        self.x1 = x0;
-        self.y2 = self.y1;
-        self.y1 = y0;
-        y0
-    }
-}
-
-/// 计算交错立体声 PCM 的 ITU-R BS.1770 K 加权 75ms 瞬时最大 RMS。
-pub fn measure_k_weighted_rms_stereo(samples: &[f32], sample_rate: u32) -> f64 {
-    let frames = samples.len() / 2;
-    if frames == 0 || sample_rate == 0 {
-        return 0.0;
-    }
-    let sr = sample_rate as f64;
-    let mut ls1 = Biquad::k_shelf(sr);
-    let mut ls2 = Biquad::k_highpass(sr);
-    let mut rs1 = Biquad::k_shelf(sr);
-    let mut rs2 = Biquad::k_highpass(sr);
-
-    let win = ((sr * SFX_LOUDNESS_WINDOW_SEC).round() as usize).max(1);
-    let mut ring = vec![0.0_f64; win];
-    let mut ring_idx = 0usize;
-    let mut sum = 0.0_f64;
-    let mut best_mean = 0.0_f64;
-
-    for f in 0..frames {
-        let l = ls2.process(ls1.process(samples[f * 2] as f64));
-        let r = rs2.process(rs1.process(samples[f * 2 + 1] as f64));
-        let p = 0.5 * (l * l + r * r);
-        if f < win {
-            ring[f] = p;
-            sum += p;
-            if f + 1 == win {
-                best_mean = best_mean.max(sum / win as f64);
-            }
-        } else {
-            sum += p - ring[ring_idx];
-            ring[ring_idx] = p;
-            ring_idx = (ring_idx + 1) % win;
-            best_mean = best_mean.max(sum / win as f64);
-        }
-    }
-    if frames < win {
-        best_mean = sum / frames as f64;
-    }
-    best_mean.max(0.0).sqrt()
-}
-
-/// 按 ITU-R BS.1770 K 加权 75ms 瞬时响度归一化立体声打击音，消除不同音源间响度断层。
-fn normalize_sfx_stereo(samples: &mut [f32], sample_rate: u32) {
-    let peak = samples
-        .iter()
-        .fold(0.0_f64, |acc, &s| acc.max((s as f64).abs()));
-    if peak <= 1e-6 {
-        return;
-    }
-    let k_rms = measure_k_weighted_rms_stereo(samples, sample_rate);
-    if k_rms <= 1e-6 {
-        return;
-    }
-    let gain = (SFX_TARGET_K_RMS / k_rms)
-        .clamp(SFX_NORM_GAIN_MIN, SFX_NORM_GAIN_MAX)
-        .min(1.0 / peak) as f32;
-    if (gain - 1.0).abs() > 1e-4 {
-        for s in samples {
-            *s *= gain;
-        }
-    }
-}
 
 /// 自动查找内置 `assets/SFX` 目录（按可执行文件同级 -> 工作目录 -> 开发工作区顺序探测）。
 pub fn default_sfx_dir() -> Option<PathBuf> {
@@ -213,11 +79,9 @@ impl SfxBank {
                 .into_iter()
                 .map(|(kind, path)| {
                     scope.spawn(move || {
-                        decode_audio_file(&path).ok().map(|track| {
-                            let mut samples = track.resample(sample_rate).samples;
-                            normalize_sfx_stereo(&mut samples, sample_rate);
-                            (kind, samples)
-                        })
+                        decode_audio_file(&path)
+                            .ok()
+                            .map(|track| (kind, track.resample(sample_rate).samples))
                     })
                 })
                 .collect();
@@ -270,6 +134,7 @@ pub fn mix_offline_pcm(
         } else {
             std::borrow::Cow::Owned(track.resample(sr))
         };
+        let bgm_gain = bgm_volume * track.peak_norm_gain();
         let src_start = (start_sec.max(0.0) * sr as f64).round() as usize;
         let src_frames = resampled.frame_count();
         for f in 0..total_frames {
@@ -277,8 +142,8 @@ pub fn mix_offline_pcm(
             if sf >= src_frames {
                 break;
             }
-            out[f * 2] += resampled.samples[sf * 2] * bgm_volume;
-            out[f * 2 + 1] += resampled.samples[sf * 2 + 1] * bgm_volume;
+            out[f * 2] += resampled.samples[sf * 2] * bgm_gain;
+            out[f * 2 + 1] += resampled.samples[sf * 2 + 1] * bgm_gain;
         }
     }
 

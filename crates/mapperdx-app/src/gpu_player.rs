@@ -103,24 +103,26 @@ impl GpuRenderer for MapperDxGpuRenderer {
         };
 
         let format = frame.format();
-        let wanted_key = format!(
-            "{}:{}",
-            match cfg.skin_preset {
-                mapperdx_player::SkinPreset::Dx => "dx",
-                mapperdx_player::SkinPreset::Sd => "sd",
-            },
-            cfg.custom_skin_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        );
+        let skin_prefix = match cfg.skin_preset {
+            mapperdx_player::SkinPreset::Dx => "dx:",
+            mapperdx_player::SkinPreset::Sd => "sd:",
+        };
+        let skin_matches = |current: &str| -> bool {
+            let Some(rest) = current.strip_prefix(skin_prefix) else {
+                return false;
+            };
+            match cfg.custom_skin_dir.as_deref() {
+                Some(p) => rest == p.to_string_lossy().as_ref(),
+                None => rest.is_empty(),
+            }
+        };
 
         let need_rebuild = self.renderer.as_ref().is_none_or(|r| r.format() != format);
         if need_rebuild {
             let atlas = self
                 .preloaded_atlas
                 .take()
-                .filter(|a| a.skin_key == wanted_key)
+                .filter(|a| skin_matches(&a.skin_key))
                 .unwrap_or_else(|| {
                     SkinAtlas::load_cached(cfg.skin_preset, cfg.custom_skin_dir.as_deref())
                 });
@@ -132,7 +134,7 @@ impl GpuRenderer for MapperDxGpuRenderer {
             ));
             self.uploaded_bg_id = 0;
         } else if let Some(r) = self.renderer.as_mut()
-            && r.skin_key() != wanted_key
+            && !skin_matches(r.skin_key())
         {
             let atlas = SkinAtlas::load_cached(cfg.skin_preset, cfg.custom_skin_dir.as_deref());
             r.set_atlas(frame.device(), frame.queue(), atlas);

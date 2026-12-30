@@ -52,6 +52,19 @@ impl AudioTrack {
         }
     }
 
+    /// BGM 峰值归一化增益：`min(4.0, 1.0 / max(peak, 1e-4))`。
+    pub fn peak_norm_gain(&self) -> f32 {
+        let peak = self
+            .samples
+            .iter()
+            .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        if peak <= 1e-6 {
+            1.0
+        } else {
+            (1.0 / peak.max(1e-4)).min(4.0)
+        }
+    }
+
     /// 线性插值重采样到目标采样率。
     pub fn resample(&self, target_rate: u32) -> Self {
         if self.sample_rate == target_rate || self.samples.is_empty() || self.sample_rate == 0 {

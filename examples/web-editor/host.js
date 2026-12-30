@@ -1,11 +1,5 @@
 import { createPlayer } from "./dist/nsh.js";
 import * as glue from "./dist/mapperdx_web_editor.js";
-import {
-  encodeWav16Stereo,
-  exportWebChartVideo,
-  mixOfflineAudioBuffer,
-  probeWebVideoEncoders,
-} from "./video-export.js";
 
 const ASSETS_BASE = "../../assets";
 const SETTINGS_KEY = "mapperdx_web_editor_settings_v1";
@@ -32,8 +26,8 @@ let durationSec = 4;
 let playheadSec = 0;
 let isPlaying = false;
 let playbackRate = 1.0;
-let bgmVolume = 0.8;
-let sfxVolume = 0.75;
+let bgmVolume = 0.30;
+let sfxVolume = 0.30;
 let muted = false;
 let loopRange = null;
 let loadedSkin = "";
@@ -41,12 +35,8 @@ let bgmFileBytes = null;
 let bgmFileName = null;
 let coverFileBytes = null;
 let coverFileName = null;
-let pvVideoFile = null;
-let webExportRunning = false;
-let webExportCancelled = false;
 
-// Web Audio API 播放、响度归一化与波形提取
-const SFX_TARGET_K_RMS = 10 ** (-13.5 / 20);
+// Web Audio API 播放与波形提取（SFX 保持原始电平，BGM 峰值归一化）
 const SFX_LOOKAHEAD_SEC = 0.045;
 const SFX_BG_LOOKAHEAD_SEC = 1.5;
 const BG_SCHEDULER_INTERVAL_MS = 200;
@@ -54,11 +44,12 @@ let audioCtx = null;
 let audioBuffer = null;
 let audioSource = null;
 let bgmGainNode = null;
+let bgmNormGain = 1.0;
 let sfxBusGain = null;
-let sfxLimiter = null;
-let masterLimiter = null;
 let clockBaseWall = 0;
 let clockBaseSong = 0;
+let smoothSongPos = -1;
+let smoothWallMs = 0;
 let sfxEvents = [];
 let nextSfxIdx = 0;
 let sfxDecodePromise = null;
@@ -66,93 +57,30 @@ let bgSchedulerTimer = null;
 let mediaLoadEpoch = 0;
 const sfxRawMap = new Map();
 const sfxBufferMap = new Map();
-const sfxNormGainMap = new Map();
 const activeSfxSources = new Set();
 const skinBundleCache = new Map();
 
-function computeSfxNormGain(buffer) {
+function computeBgmPeakNormGain(buffer) {
   const chCount = buffer.numberOfChannels;
   const frames = buffer.length;
-  const sr = buffer.sampleRate;
-  if (chCount === 0 || frames === 0 || sr <= 0) return 1.0;
-
-  // ITU-R BS.1770-4 K 加权（高频搁架 + 高通）
-  const k1 = Math.tan((Math.PI * 1681.974450955533) / sr);
-  const vh = 10 ** (3.999843853973347 / 20);
-  const vb = vh ** 0.4996667741545416;
-  const q1 = 0.7071752369554196;
-  const a01 = 1 + k1 / q1 + k1 * k1;
-  const s1b0 = (vh + (vb * k1) / q1 + k1 * k1) / a01;
-  const s1b1 = (2 * (k1 * k1 - vh)) / a01;
-  const s1b2 = (vh - (vb * k1) / q1 + k1 * k1) / a01;
-  const s1a1 = (2 * (k1 * k1 - 1)) / a01;
-  const s1a2 = (1 - k1 / q1 + k1 * k1) / a01;
-
-  const k2 = Math.tan((Math.PI * 38.13547087602444) / sr);
-  const q2 = 0.5003270373238773;
-  const a02 = 1 + k2 / q2 + k2 * k2;
-  const s2b0 = 1 / a02;
-  const s2b1 = -2 / a02;
-  const s2b2 = 1 / a02;
-  const s2a1 = (2 * (k2 * k2 - 1)) / a02;
-  const s2a2 = (1 - k2 / q2 + k2 * k2) / a02;
-
-  const power = new Float64Array(frames);
   let peak = 0;
   for (let c = 0; c < chCount; c++) {
     const data = buffer.getChannelData(c);
-    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-    let hx1 = 0, hx2 = 0, hy1 = 0, hy2 = 0;
     for (let i = 0; i < frames; i++) {
-      const x0 = data[i];
-      const ax = Math.abs(x0);
+      const ax = Math.abs(data[i]);
       if (ax > peak) peak = ax;
-      const y0 = s1b0 * x0 + s1b1 * x1 + s1b2 * x2 - s1a1 * y1 - s1a2 * y2;
-      x2 = x1; x1 = x0; y2 = y1; y1 = y0;
-      const h0 = s2b0 * y0 + s2b1 * hx1 + s2b2 * hx2 - s2a1 * hy1 - s2a2 * hy2;
-      hx2 = hx1; hx1 = y0; hy2 = hy1; hy1 = h0;
-      power[i] += h0 * h0;
     }
   }
   if (peak <= 1e-6) return 1.0;
-
-  const win = Math.max(1, Math.round(sr * 0.075));
-  let sum = 0;
-  let best = 0;
-  for (let i = 0; i < frames; i++) {
-    const p = power[i] / chCount;
-    sum += p;
-    if (i >= win) sum -= power[i - win] / chCount;
-    if (i + 1 >= win && sum > best) best = sum;
-  }
-  const mean = frames < win ? sum / frames : best / win;
-  const kRms = Math.sqrt(Math.max(0, mean));
-  if (kRms <= 1e-6) return 1.0;
-  return Math.min(Math.max(SFX_TARGET_K_RMS / kRms, 0.25), 2.0, 1.0 / peak);
+  return Math.min(4.0, 1.0 / Math.max(peak, 1e-4));
 }
 
 function ensureAudioCtx() {
   if (!audioCtx) {
     audioCtx = new AudioContext();
-    masterLimiter = audioCtx.createDynamicsCompressor();
-    masterLimiter.threshold.value = -2;
-    masterLimiter.knee.value = 4;
-    masterLimiter.ratio.value = 12;
-    masterLimiter.attack.value = 0.002;
-    masterLimiter.release.value = 0.06;
-    masterLimiter.connect(audioCtx.destination);
-
-    sfxLimiter = audioCtx.createDynamicsCompressor();
-    sfxLimiter.threshold.value = -6;
-    sfxLimiter.knee.value = 6;
-    sfxLimiter.ratio.value = 12;
-    sfxLimiter.attack.value = 0.002;
-    sfxLimiter.release.value = 0.08;
-    sfxLimiter.connect(masterLimiter);
-
     sfxBusGain = audioCtx.createGain();
     sfxBusGain.gain.value = muted ? 0 : sfxVolume;
-    sfxBusGain.connect(sfxLimiter);
+    sfxBusGain.connect(audioCtx.destination);
   }
   if (audioCtx.state === "suspended") void audioCtx.resume();
   return audioCtx;
@@ -187,10 +115,22 @@ function stopAudioNode() {
 
 function currentSongTime() {
   if (!isPlaying) return playheadSec;
-  if (audioCtx && audioBuffer && audioSource) {
-    return clockBaseSong + (audioCtx.currentTime - clockBaseWall) * playbackRate;
+  const nowMs = performance.now();
+  const raw =
+    audioCtx && audioBuffer && audioSource
+      ? clockBaseSong + (audioCtx.currentTime - clockBaseWall) * playbackRate
+      : clockBaseSong + ((nowMs - clockBaseWall) / 1000) * playbackRate;
+  if (smoothSongPos < 0) {
+    smoothSongPos = raw;
+    smoothWallMs = nowMs;
+    return raw;
   }
-  return clockBaseSong + ((performance.now() - clockBaseWall) / 1000) * playbackRate;
+  const dt = Math.min(0.05, Math.max(0, (nowMs - smoothWallMs) / 1000));
+  smoothWallMs = nowMs;
+  const predicted = smoothSongPos + dt * playbackRate;
+  const err = raw - predicted;
+  smoothSongPos = Math.abs(err) > 0.045 ? raw : Math.max(smoothSongPos, predicted + err * 0.08);
+  return smoothSongPos;
 }
 
 function syncSfxCursor(sec) {
@@ -223,7 +163,6 @@ async function decodeSfxBuffers() {
       try {
         const decoded = await ctx.decodeAudioData(raw.slice(0));
         sfxBufferMap.set(key, decoded);
-        sfxNormGainMap.set(key, computeSfxNormGain(decoded));
       } catch {
         // ignore
       }
@@ -265,7 +204,7 @@ function flushSfxUpTo(sec, lookaheadSec = activeSfxLookahead()) {
     const src = audioCtx.createBufferSource();
     const gain = audioCtx.createGain();
     src.buffer = buf;
-    gain.gain.value = (gainVal ?? 0.85) * (sfxNormGainMap.get(kind) ?? 1.0);
+    gain.gain.value = gainVal ?? 0.30;
     src.connect(gain);
     gain.connect(sfxBusGain);
     activeSfxSources.add(src);
@@ -284,6 +223,7 @@ function flushSfxUpTo(sec, lookaheadSec = activeSfxLookahead()) {
 
 function startWebAudioClock() {
   stopAudioNode();
+  smoothSongPos = -1;
   syncSfxCursor(playheadSec);
   if (!muted && sfxVolume > 0.01) {
     ensureAudioCtx();
@@ -295,11 +235,11 @@ function startWebAudioClock() {
     const ctx = ensureAudioCtx();
     const src = ctx.createBufferSource();
     const gain = ctx.createGain();
-    gain.gain.value = muted ? 0 : bgmVolume;
+    gain.gain.value = muted ? 0 : bgmVolume * bgmNormGain;
     src.buffer = audioBuffer;
     src.playbackRate.value = playbackRate;
     src.connect(gain);
-    gain.connect(masterLimiter || ctx.destination);
+    gain.connect(ctx.destination);
     const offset = Math.max(0, Math.min(audioBuffer.duration, playheadSec));
     clockBaseWall = ctx.currentTime;
     clockBaseSong = offset;
@@ -424,17 +364,18 @@ function pickLocalFiles({ accept = "", directory = false } = {}) {
 function clearJsMediaState() {
   stopAudioNode();
   audioBuffer = null;
+  bgmNormGain = 1.0;
   bgmFileBytes = null;
   bgmFileName = null;
   coverFileBytes = null;
   coverFileName = null;
-  pvVideoFile = null;
 }
 
 function resetPlaybackState() {
   stopAudioNode();
   isPlaying = false;
   playheadSec = 0;
+  smoothSongPos = -1;
   loopRange = null;
   syncBgScheduler();
 }
@@ -494,12 +435,6 @@ async function loadFilesBatch(entries, { isFolder = false } = {}) {
       (x.file.type.startsWith("image/") || /\.(png|jpe?g|webp)$/.test(x.base)),
   );
 
-  const videoItem =
-    items.find((x) => x.base === "pv.mp4" || x.base === "pv.webm") ||
-    items.find(
-      (x) => x.file.type.startsWith("video/") || /\.(mp4|webm|mov|m4v)$/.test(x.base),
-    );
-
   if (chartItem) {
     resetPlaybackState();
     if (replaceAll) {
@@ -545,16 +480,6 @@ async function loadFilesBatch(entries, { isFolder = false } = {}) {
     glue.web_editor_register_custom_image(img.rel, bytes);
   }
 
-  if (videoItem) {
-    pvVideoFile = videoItem.file;
-    nshPlayer?.hostEvent("log.push", {
-      id: Date.now(),
-      level: "info",
-      tag: "PV",
-      message: `已挂载背景视频：${videoItem.file.name}（导出时自动合成）`,
-    });
-  }
-
   if (audioItem) {
     const raw = await audioItem.file.arrayBuffer();
     if (epoch !== mediaLoadEpoch) return;
@@ -578,6 +503,7 @@ async function loadFilesBatch(entries, { isFolder = false } = {}) {
     bgmFileBytes = new Uint8Array(raw);
     bgmFileName = audioItem.file.name;
     audioBuffer = decoded;
+    bgmNormGain = computeBgmPeakNormGain(audioBuffer);
     const waveform = computeWaveformPeaks(audioBuffer);
     const meta = JSON.parse(
       glue.web_editor_rpc(
@@ -632,8 +558,8 @@ async function collectDroppedFiles(dataTransfer) {
 
 function applyAudioSettings(audioCfg) {
   if (!audioCfg) return;
-  bgmVolume = Number(audioCfg.bgm_volume ?? 0.8);
-  sfxVolume = Number(audioCfg.sfx_volume ?? 0.75);
+  bgmVolume = Number(audioCfg.bgm_volume ?? 0.30);
+  sfxVolume = Number(audioCfg.sfx_volume ?? 0.30);
   muted = Boolean(audioCfg.muted ?? false);
   const nextRate = Number(audioCfg.playback_rate ?? 1.0);
   if (Math.abs(nextRate - playbackRate) > 1e-3) {
@@ -644,7 +570,7 @@ function applyAudioSettings(audioCfg) {
     }
   }
   if (bgmGainNode) {
-    bgmGainNode.gain.value = muted ? 0 : bgmVolume;
+    bgmGainNode.gain.value = muted ? 0 : bgmVolume * bgmNormGain;
   }
   if (sfxBusGain) {
     sfxBusGain.gain.value = muted ? 0 : sfxVolume;
@@ -722,120 +648,6 @@ async function handleHostCall(method, args = {}) {
         log: { id: Date.now(), level: "info", tag: "PNG", message: "已导出高清 PNG 截图" },
       };
     }
-    case "export.cancel": {
-      webExportCancelled = true;
-      return { cancelled: true };
-    }
-    case "export.audioWav": {
-      const cfg = JSON.parse(glue.web_editor_rpc("app.init", "{}")).settings?.export || {};
-      const startSec = loopRange ? loopRange[0] : 0;
-      const endSec = loopRange ? loopRange[1] : durationSec;
-      try {
-        await decodeSfxBuffers();
-        const mixed = await mixOfflineAudioBuffer({
-          bgmBuffer: audioBuffer,
-          sfxEvents,
-          sfxBuffers: sfxBufferMap,
-          sfxNormGains: sfxNormGainMap,
-          startSec,
-          endSec,
-          bgmVolume: Number(cfg.bgm_volume ?? 0.85),
-          sfxVolume: Number(cfg.sfx_volume ?? 0.75),
-          sampleRate: 48000,
-        });
-        const wavBytes = encodeWav16Stereo(mixed);
-        const fileName = args.fileName || "chart_mix.wav";
-        downloadBlob(fileName, new Blob([wavBytes], { type: "audio/wav" }));
-        return {
-          ok: true,
-          log: { id: Date.now(), level: "info", tag: "WAV", message: `已导出混音 WAV：${fileName}` },
-        };
-      } catch (err) {
-        const message = String(err?.message || err);
-        return {
-          ok: false,
-          error: message,
-          log: { id: Date.now(), level: "error", tag: "WAV", message },
-        };
-      }
-    }
-    case "export.start": {
-      if (webExportRunning) {
-        throw new Error("export already running");
-      }
-      const initState = JSON.parse(glue.web_editor_rpc("app.init", "{}"));
-      const exportCfg = initState.settings?.export || {};
-      const title = initState.snapshot?.metadata?.title || "mapperdx_export";
-      const startSec = loopRange ? loopRange[0] : Number(exportCfg.start_sec || 0);
-      const endSec = loopRange
-        ? loopRange[1]
-        : exportCfg.end_sec
-          ? Number(exportCfg.end_sec)
-          : Math.max(startSec + 1, durationSec + 1.2);
-
-      webExportRunning = true;
-      webExportCancelled = false;
-      nshPlayer?.hostEvent("export.status", {
-        state: "running",
-        rendered: 0,
-        total: 1,
-        fps: 0,
-        stage: "init",
-        encoder: "",
-      });
-
-      void (async () => {
-        try {
-          if (sfxRawMap.size > 0 && sfxBufferMap.size < sfxRawMap.size) {
-            await decodeSfxBuffers();
-          }
-          refreshSfxEvents();
-          const result = await exportWebChartVideo({
-            glue,
-            exportCfg,
-            title,
-            bgmBuffer: audioBuffer,
-            sfxEvents,
-            sfxBuffers: sfxBufferMap,
-            sfxNormGains: sfxNormGainMap,
-            pvBlob: pvVideoFile,
-            startSec,
-            endSec,
-            isCancelled: () => webExportCancelled,
-            onProgress: (st) => nshPlayer?.hostEvent("export.status", st),
-          });
-          if (result?.cancelled) {
-            nshPlayer?.hostEvent("export.status", { state: "idle" });
-            return;
-          }
-          nshPlayer?.hostEvent("export.status", {
-            state: "done",
-            outputPath: result.outputPath,
-            elapsedSec: result.elapsedSec,
-            encoder: result.encoder,
-            hw: Boolean(result.hw),
-          });
-          nshPlayer?.hostEvent("log.push", {
-            id: Date.now(),
-            level: "info",
-            tag: "EXPORT",
-            message: `${result.outputPath} (${result.elapsedSec.toFixed(1)}s · ${result.encoder})`,
-          });
-        } catch (err) {
-          const message = String(err?.message || err);
-          nshPlayer?.hostEvent("export.status", { state: "failed", message });
-          nshPlayer?.hostEvent("log.push", {
-            id: Date.now(),
-            level: "error",
-            tag: "EXPORT",
-            message,
-          });
-        } finally {
-          webExportRunning = false;
-        }
-      })();
-      return { started: true };
-    }
     case "app.init": {
       try {
         const saved = localStorage.getItem(SETTINGS_KEY);
@@ -853,12 +665,6 @@ async function handleHostCall(method, args = {}) {
       const initRes = JSON.parse(glue.web_editor_rpc("app.init", "{}"));
       durationSec = initRes.snapshot?.durationSec || 4;
       refreshSfxEvents();
-      const expCfg = initRes.settings?.export;
-      initRes.encoderProbe = await probeWebVideoEncoders(
-        Number(expCfg?.width || 1080),
-        Number(expCfg?.height || 1080),
-        Number(expCfg?.fps || 60),
-      );
       return initRes;
     }
     case "settings.patch": {
@@ -873,17 +679,16 @@ async function handleHostCall(method, args = {}) {
         if (res.settings.player?.skin_preset) {
           await fetchSkin(res.settings.player.skin_preset);
         }
-        if (res.settings.export) {
-          void probeWebVideoEncoders(
-            Number(res.settings.export.width || 1080),
-            Number(res.settings.export.height || 1080),
-            Number(res.settings.export.fps || 60),
-          ).then((probe) => {
-            nshPlayer?.hostEvent("encoder.probe", probe);
-          });
-        }
       }
       return res;
+    }
+    case "app.openUrl": {
+      const url = String(args.url || "");
+      if (url.startsWith("https://") || url.startsWith("http://")) {
+        window.open(url, "_blank", "noopener,noreferrer");
+        return { ok: true };
+      }
+      return { ok: false };
     }
     case "playback.toggle": {
       const res = JSON.parse(glue.web_editor_rpc(method, JSON.stringify(args)));
@@ -959,7 +764,7 @@ function advancePlayback(emitUi, now = performance.now()) {
     playheadSec = sec;
     flushSfxUpTo(sec, activeSfxLookahead());
     glue.web_editor_set_clock(sec, true);
-    if (emitUi && now - lastTickEmit >= 33) {
+    if (emitUi && now - lastTickEmit >= 8) {
       lastTickEmit = now;
       nshPlayer?.hostEvent("playback.tick", { playheadSec: sec, isPlaying: true, durationSec });
     }

@@ -1,8 +1,8 @@
 use std::f32::consts::TAU;
 
 use mapperdx_audio::{
-    AudioTrack, SfxBank, SfxKind, build_sfx_events, compute_waveform, decode_audio_file,
-    measure_k_weighted_rms_stereo, mix_offline_pcm, write_wav_stereo_16,
+    AudioSettings, AudioTrack, SfxBank, SfxKind, build_sfx_events, compute_waveform,
+    decode_audio_file, mix_offline_pcm, write_wav_stereo_16,
 };
 use mapperdx_simai::{ParseOptions, parse_chart};
 
@@ -26,7 +26,7 @@ fn synthesize_mix_wav_and_waveform() {
 
     let bank = SfxBank::default();
     assert!(bank.loaded_count() >= 7, "应加载 assets/SFX 中的真实街机打击音 WAV");
-    let mixed = mix_offline_pcm(Some(&bgm), &events, &bank, 0.0, 2.0, 0.7, 0.8);
+    let mixed = mix_offline_pcm(Some(&bgm), &events, &bank, 0.0, 2.0, 0.30, 0.30);
     assert_eq!(mixed.frame_count(), (sr * 2) as usize);
 
     let tmp = std::env::temp_dir().join("mapperdx_audio_test.wav");
@@ -43,31 +43,27 @@ fn synthesize_mix_wav_and_waveform() {
 }
 
 #[test]
-fn sfx_bank_normalizes_loudness_across_all_clips() {
-    let bank = SfxBank::default();
-    let mut k_dbs = Vec::new();
-    for kind in SfxKind::ALL {
-        let clip = bank.clip(kind);
-        if clip.is_empty() {
-            continue;
-        }
-        let peak = clip.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
-        assert!(
-            peak <= 1.001,
-            "{kind:?} 归一化后峰值不应削波: peak={peak}"
-        );
-        let k_rms = measure_k_weighted_rms_stereo(clip, bank.sample_rate);
-        let db = 20.0 * k_rms.log10();
-        k_dbs.push((kind, db));
-    }
-    assert!(k_dbs.len() >= 8);
-    let min_db = k_dbs.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
-    let max_db = k_dbs
-        .iter()
-        .map(|(_, d)| *d)
-        .fold(f64::NEG_INFINITY, f64::max);
-    assert!(
-        max_db - min_db < 1.0,
-        "各打击音 K 加权瞬时响度极差应控制在 1 dB 内，实际: {k_dbs:?}"
-    );
+fn default_loudness_and_raw_sfx_levels() {
+    let defaults = AudioSettings::default();
+    assert!((defaults.bgm_volume - 0.30).abs() < 1e-6);
+    assert!((defaults.sfx_volume - 0.30).abs() < 1e-6);
+
+    let parsed = parse_chart("(120){4}\n1,\nE\n", ParseOptions::default());
+    let events = build_sfx_events(&parsed.chart);
+    let answer = events.iter().find(|e| e.kind == SfxKind::Answer).unwrap();
+    let tap = events.iter().find(|e| e.kind == SfxKind::Tap).unwrap();
+    assert!((answer.gain - 0.80).abs() < 1e-6);
+    assert!((tap.gain - 0.30).abs() < 1e-6);
+
+    // 验证 BGM 峰值归一化：min(4.0, 1.0 / max(peak, 1e-4))
+    let quiet = AudioTrack {
+        sample_rate: 44_100,
+        samples: vec![0.5, -0.5, 0.25, -0.25],
+    };
+    assert!((quiet.peak_norm_gain() - 2.0).abs() < 1e-5);
+    let ultra_quiet = AudioTrack {
+        sample_rate: 44_100,
+        samples: vec![0.05, -0.05],
+    };
+    assert!((ultra_quiet.peak_norm_gain() - 4.0).abs() < 1e-5);
 }

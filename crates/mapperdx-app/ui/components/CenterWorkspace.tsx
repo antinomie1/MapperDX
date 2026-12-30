@@ -1,14 +1,16 @@
-import { cleanup, computed, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Editor, Input, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { t } from "../i18n";
 import {
   activeDifficulty,
+  activeFollowRange,
   bottomTab,
   chartText,
   cursorTimeSec,
   diagnostics,
   difficulties,
   findOpen,
+  isPlaying,
   jumpEditorToTime,
   logs,
   loopRange,
@@ -82,6 +84,38 @@ export function CenterWorkspace() {
       source: d.source,
     })),
   );
+
+  const editorDecorations = computed(() => {
+    const r = activeFollowRange();
+    if (!r) return [];
+    return [
+      {
+        range: {
+          start: { line: r.startLine, column: r.startCol },
+          end: { line: r.endLine, column: r.endCol },
+        },
+        class: "bg-foreground/15 text-foreground rounded-[2px]",
+        lineClass: "bg-foreground/[0.06]",
+      },
+    ];
+  });
+
+  // 播放期间自动滚动到当前高亮音符所在行（不抢光标与焦点）
+  let lastFollowedLine = -1;
+  effect(() => {
+    const playing = isPlaying();
+    const r = activeFollowRange();
+    if (!r) {
+      lastFollowedLine = -1;
+      return;
+    }
+    if (playing && r.startLine !== lastFollowedLine) {
+      lastFollowedLine = r.startLine;
+      editorApi?.scrollToLine(r.startLine);
+    } else if (!playing) {
+      lastFollowedLine = -1;
+    }
+  });
 
   // 多难度快速标签页：显示所有已有谱面（及当前激活槽位）
   const diffTabs = computed(() => {
@@ -200,6 +234,7 @@ export function CenterWorkspace() {
               scrollbarInset={{ right: 10, bottom: 10 }}
               search={searchProp()}
               diagnostics={editorDiags()}
+              decorations={editorDecorations()}
               onChange={(val: unknown) => {
                 const text =
                   typeof val === "string"

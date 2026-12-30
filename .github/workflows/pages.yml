@@ -61,7 +61,7 @@ jobs:
         run: |
           rm -rf site
           mkdir -p site/examples/web-editor
-          cp examples/web-editor/index.html examples/web-editor/host.js examples/web-editor/video-export.js site/examples/web-editor/
+          cp examples/web-editor/index.html examples/web-editor/host.js site/examples/web-editor/
           cp -r examples/web-editor/dist site/examples/web-editor/dist
           cp -r assets site/assets
           touch site/.nojekyll

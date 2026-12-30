@@ -133,6 +133,9 @@ fn sample_circle_pattern(local_pos: vec2<f32>, clip_r: f32, exit_scale: f32, ani
 
 // 32 颗星芒粒子
 fn sample_stars(local_pos: vec2<f32>, clip_r: f32, anim_t: f32, seed: f32) -> vec4<f32> {
+    if (anim_t < 0.025 || anim_t >= 1.0) {
+        return vec4<f32>(0.0);
+    }
     var acc = vec4<f32>(0.0);
     let rot = seed * 6.2831853 / 4096.0;
     let cs = cos(rot);

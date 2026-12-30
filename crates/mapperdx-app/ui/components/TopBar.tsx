@@ -17,6 +17,7 @@ import {
   openAudioDialog,
   openChartDialog,
   openCoverDialog,
+  openExternalUrl,
   openFolderDialog,
   packZipDialog,
   patchSettings,
@@ -59,9 +60,17 @@ export function useApplicationMenu(): void {
           { label: t("menu.file.packZip"), onSelect: () => { void packZipDialog(); } },
           { type: "separator" },
           { label: t("menu.file.exportPlain"), onSelect: () => { void exportPlainDialog(); } },
-          { label: t("menu.file.exportWav"), onSelect: () => { void exportWavDialog(); } },
+          ...(isWeb
+            ? []
+            : [
+                { label: t("menu.file.exportWav"), onSelect: () => { void exportWavDialog(); } },
+              ]),
           { label: t("menu.file.exportCover"), onSelect: () => coverModalOpen.set(true) },
-          { label: t("menu.file.exportVideo"), shortcut: "mod+e", onSelect: () => exportOpen.set(true) },
+          ...(isWeb
+            ? []
+            : [
+                { label: t("menu.file.exportVideo"), shortcut: "mod+e", onSelect: () => exportOpen.set(true) },
+              ]),
           { type: "separator" },
           { label: t("menu.file.settings"), shortcut: "mod+,", onSelect: () => settingsOpen.set(true) },
         ],
@@ -284,6 +293,14 @@ export function TopBar() {
 
         <IconButton
           size="sm"
+          icon="github"
+          label={t("top.github")}
+          onPress={() => {
+            void openExternalUrl("https://github.com/antinomie1/MapperDX");
+          }}
+        />
+        <IconButton
+          size="sm"
           icon={isDark() ? "sun" : "moon"}
           label={t("top.themeToggle")}
           onPress={() => {
@@ -292,13 +309,15 @@ export function TopBar() {
             });
           }}
         />
-        <IconButton
-          size="sm"
-          icon="export"
-          label={t("top.export")}
-          active={exportOpen()}
-          onPress={() => exportOpen.set(true)}
-        />
+        <If when={!isWeb}>
+          <IconButton
+            size="sm"
+            icon="export"
+            label={t("top.export")}
+            active={exportOpen()}
+            onPress={() => exportOpen.set(true)}
+          />
+        </If>
         <IconButton
           size="sm"
           icon="gear"

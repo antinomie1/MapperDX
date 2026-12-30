@@ -28,9 +28,9 @@ use mapperdx_player::{
 };
 use mapperdx_simai::{
     Chart, ChartBookmark, ChartStats, DiagnosticSeverity, Difficulty, MaidataDocument, MirrorAxis,
-    NoteKind, ParseOptions, auto_complete_durations, compute_stats, cursor_to_time,
-    discover_chart_media, extract_bookmarks, mirror_chart_text, normalize_chart_text,
-    normalize_fullwidth, parse_chart, reset_to_lane_one, rotate_chart_text,
+    NoteKind, ParseOptions, auto_complete_durations, collect_follow_spans, compute_stats,
+    cursor_to_time, discover_chart_media, extract_bookmarks, mirror_chart_text,
+    normalize_chart_text, normalize_fullwidth, parse_chart, reset_to_lane_one, rotate_chart_text,
     selection_beat_summary, strip_alpha_syntax, time_to_cursor,
 };
 use nsh_core::platform::Appearance;
@@ -133,6 +133,8 @@ struct TimelineMetaDto {
     bpm_points: Vec<[f64; 2]>,
     /// `[time_sec, kind_id]` (0=Tap, 1=Hold, 2=Slide, 3=Touch, 4=Break)
     note_ticks: Vec<[f32; 2]>,
+    /// `[time_sec, start_line, start_col, end_line, end_col]`（0-based，供播放跟随高亮与滚动）
+    follow_spans: Vec<[f64; 5]>,
     first_offset_sec: f64,
 }
 
@@ -269,7 +271,7 @@ impl BackendState {
         );
         let stats = compute_stats(&parse_out.chart, 1.0);
         let bookmarks = extract_bookmarks(&initial_text, &parse_out.chart);
-        let timeline = build_timeline_meta(&parse_out.chart);
+        let timeline = build_timeline_meta(&initial_text, &parse_out.chart);
         let muri = if settings.auto_muri_analysis {
             Arc::new(analyze_muri(&parse_out.chart, &settings.muri))
         } else {
@@ -393,7 +395,7 @@ impl BackendState {
         }
         let stats = compute_stats(&out.chart, 1.0);
         let bookmarks = extract_bookmarks(&self.chart_text, &out.chart);
-        let timeline = build_timeline_meta(&out.chart);
+        let timeline = build_timeline_meta(&self.chart_text, &out.chart);
         let chart_dur = out.chart.duration_sec.max(4.0);
         let sfx = Arc::new(build_sfx_events(&out.chart));
         let prepared = Arc::new(PreparedChart::new(out.chart));
@@ -751,6 +753,7 @@ fn spawn_playback_ticker(
     render_shared: Arc<Mutex<PlayerRenderShared>>,
     channel: HostChannel,
 ) {
+    let clock = state.lock().audio_engine.clock();
     let _ = std::thread::Builder::new()
         .name("mapperdx-ui-tick".to_owned())
         .spawn(move || {
@@ -758,7 +761,8 @@ fn spawn_playback_ticker(
             let mut last_playing = false;
             let mut startup_wakes = 0u16;
             loop {
-                std::thread::sleep(Duration::from_millis(33));
+                let sleep_ms = if last_playing { 8 } else { 33 };
+                std::thread::sleep(Duration::from_millis(sleep_ms));
 
                 if startup_wakes < 160 {
                     let g = render_shared.lock();
@@ -770,13 +774,12 @@ fn spawn_playback_ticker(
                     }
                 }
 
-                let (pos, playing, dur) = {
-                    let st = state.lock();
-                    (
-                        st.audio_engine.position_sec(),
-                        st.audio_engine.is_playing(),
-                        st.duration_sec,
-                    )
+                let playing = clock.is_playing();
+                let pos = clock.position_sec();
+                let dur = if playing != last_playing || (pos - last_pos).abs() > 0.002 {
+                    state.lock().duration_sec
+                } else {
+                    0.0
                 };
 
                 if playing != last_playing {
@@ -785,7 +788,7 @@ fn spawn_playback_ticker(
                     g.wake();
                 }
 
-                if playing != last_playing || (pos - last_pos).abs() > 0.005 {
+                if playing != last_playing || (pos - last_pos).abs() > 0.002 {
                     last_pos = pos;
                     last_playing = playing;
                     let _ = channel.send(
@@ -1022,6 +1025,20 @@ fn register_handlers(channel: &HostChannel, state: &Arc<Mutex<BackendState>>) {
             } else {
                 call.resolve(json!({ "line": 0, "col": 0 }));
             }
+        });
+    }
+
+    // app.openUrl（仅放行 http/https 外链）
+    {
+        channel.handle("app.openUrl", move |call: HostCall| {
+            let url = call.data().get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let allowed = url.starts_with("https://") || url.starts_with("http://");
+            let ok = if allowed {
+                open_external_url(url)
+            } else {
+                false
+            };
+            call.resolve(json!({ "ok": ok }));
         });
     }
 
@@ -1997,7 +2014,19 @@ fn line_col_to_byte(text: &str, line_0: u32, col_0: u32) -> usize {
     byte_off
 }
 
-fn build_timeline_meta(chart: &Chart) -> TimelineMetaDto {
+fn open_external_url(url: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let status = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let status = Command::new("xdg-open").arg(url).spawn();
+    status.is_ok()
+}
+
+fn build_timeline_meta(text: &str, chart: &Chart) -> TimelineMetaDto {
     let bpm_points = chart
         .bpm_changes
         .iter()
@@ -2038,6 +2067,7 @@ fn build_timeline_meta(chart: &Chart) -> TimelineMetaDto {
     TimelineMetaDto {
         bpm_points,
         note_ticks,
+        follow_spans: collect_follow_spans(text, chart),
         first_offset_sec: chart.first_offset_sec,
     }
 }

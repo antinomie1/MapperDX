@@ -6,20 +6,44 @@ import {
   cursorLine,
   diagnostics,
   metadata,
+  playheadSec,
   selectionBeats,
   selectionCommas,
   settings,
   showSidebar,
   sidebarSection,
   stats,
+  timelineMeta,
   toggleAlphaSyntax,
 } from "../store";
 import { Icon } from "./Icons";
 
+function formatBpm(bpm: number): string {
+  if (!Number.isFinite(bpm) || bpm <= 0) return "—";
+  if (Math.abs(bpm - Math.round(bpm)) < 0.005) return String(Math.round(bpm));
+  return bpm.toFixed(2).replace(/\.?0+$/, "");
+}
+
 export function StatusBar() {
   const alpha = () => settings().enable_alpha_syntax;
   const issueCount = () => diagnostics().length;
-  const bpmText = () => metadata().wholeBpm.trim() || "—";
+  const bpmText = () => {
+    const pts = timelineMeta().bpmPoints;
+    if (pts && pts.length > 0) {
+      const t = playheadSec();
+      let cur = pts[0][1];
+      for (let i = 0; i < pts.length; i++) {
+        if (pts[i][0] <= t + 0.001) cur = pts[i][1];
+        else break;
+      }
+      if (cur > 0) return formatBpm(cur);
+    }
+    const whole = Number(metadata().wholeBpm.trim());
+    if (Number.isFinite(whole) && whole > 0) return formatBpm(whole);
+    const maxBpm = stats().max_bpm ?? 0;
+    if (maxBpm > 0) return formatBpm(maxBpm);
+    return "—";
+  };
 
   return (
     <View class="h-8 px-3 flex-row items-center justify-between border-t border-border bg-card">

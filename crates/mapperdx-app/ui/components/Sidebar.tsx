@@ -1,4 +1,4 @@
-import { Canvas, computed, Scroll, signal, Text, View } from "nsh";
+import { computed, Scroll, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 import { t } from "../i18n";
 import {
@@ -41,7 +41,6 @@ import {
   sidebarSection,
   updateMetadata,
 } from "../store";
-import { canvasPalette } from "../theme";
 import type { SidebarSection } from "../types";
 import { Icon, type IconName } from "./Icons";
 import {
@@ -71,30 +70,6 @@ const SNIPPETS: { labelKey: string; code: string }[] = [
   { labelKey: "tools.snip.touch", code: "{4}Cf,A1,B2,E3," },
   { labelKey: "tools.snip.break", code: "{4}1b,3b,5b,7b," },
 ];
-
-// 33 区触控快捷面板传感器坐标（归一化半径 r ∈ [0, 1]）
-interface SensorNode {
-  id: string;
-  x: number;
-  y: number;
-  r: number;
-}
-
-const TOUCH_SENSORS: SensorNode[] = (() => {
-  const nodes: SensorNode[] = [{ id: "C", x: 0, y: 0, r: 0.17 }];
-  for (let i = 1; i <= 8; i++) {
-    const aDeg = -67.5 + (i - 1) * 45;
-    const aRad = (aDeg * Math.PI) / 180;
-    nodes.push({ id: `A${i}`, x: Math.cos(aRad) * 0.82, y: Math.sin(aRad) * 0.82, r: 0.12 });
-    nodes.push({ id: `B${i}`, x: Math.cos(aRad) * 0.44, y: Math.sin(aRad) * 0.44, r: 0.11 });
-
-    const dDeg = -90 + (i - 1) * 45;
-    const dRad = (dDeg * Math.PI) / 180;
-    nodes.push({ id: `D${i}`, x: Math.cos(dRad) * 0.82, y: Math.sin(dRad) * 0.82, r: 0.10 });
-    nodes.push({ id: `E${i}`, x: Math.cos(dRad) * 0.56, y: Math.sin(dRad) * 0.56, r: 0.10 });
-  }
-  return nodes;
-})();
 
 export function ActivityBar() {
   const issueCount = () => diagnostics().length;
@@ -600,117 +575,6 @@ function DiagnosticsSection() {
   );
 }
 
-/** 33 区触控快捷编写圆盘（点击任意 A/B/C/D/E 传感器直接插入到光标处）。 */
-function TouchQuickPad() {
-  const mode = signal<"tap" | "hanabi" | "hold">("tap");
-  const hovered = signal<string | null>(null);
-  const padSize = signal(220);
-
-  const hitSensor = (lx: number, ly: number): string | null => {
-    const s = Math.max(40, padSize());
-    const cx = s * 0.5;
-    const cy = s * 0.5;
-    const rad = s * 0.44;
-    const nx = (lx - cx) / rad;
-    const ny = (ly - cy) / rad;
-    let best: string | null = null;
-    let bestDist = 0.22;
-    for (const node of TOUCH_SENSORS) {
-      const d = Math.hypot(nx - node.x, ny - node.y);
-      if (d <= node.r * 1.15 && d < bestDist) {
-        bestDist = d;
-        best = node.id;
-      }
-    }
-    return best;
-  };
-
-  return (
-    <SurfaceCard class="items-center gap-2.5">
-      <View class="w-full">
-        <SegmentedControl<"tap" | "hanabi" | "hold">
-          value={mode()}
-          options={[
-            { value: "tap", label: t("tools.touchMode.tap") },
-            { value: "hanabi", label: t("tools.touchMode.hanabi") },
-            { value: "hold", label: t("tools.touchMode.hold") },
-          ]}
-          onChange={(v) => mode.set(v)}
-        />
-      </View>
-
-      <View
-        class="size-[216px] relative"
-        onLayout={(ev) => {
-          const w = ev?.bounds?.size?.width ?? 216;
-          if (w > 40) padSize.set(w);
-        }}
-        onMouseMove={(ev) => {
-          const x = ev?.position?.x;
-          const y = ev?.position?.y;
-          if (typeof x === "number" && typeof y === "number") {
-            hovered.set(hitSensor(x, y));
-          }
-        }}
-        onMouseLeave={() => hovered.set(null)}
-        onPressDown={(ev) => {
-          const x = ev?.position?.x ?? 0;
-          const y = ev?.position?.y ?? 0;
-          const hit = hitSensor(x, y);
-          if (!hit) return;
-          const m = mode();
-          const suffix = m === "hanabi" ? "f" : m === "hold" ? "h[4:1]" : "";
-          insertInEditor(`${hit}${suffix},`);
-        }}
-      >
-        <Canvas
-          class="absolute inset-0 pointer-events-none"
-          draw={(cx, sz) => {
-            const s = Math.min(sz.width, sz.height);
-            if (s < 20) return;
-            const pal = canvasPalette(settings().theme_id);
-            const mid = s * 0.5;
-            const rad = s * 0.44;
-            const hov = hovered();
-
-            // 外盘背景环
-            cx.fillStyle = pal.surface;
-            cx.strokeStyle = pal.border;
-            cx.lineWidth = 1.5;
-            cx.beginPath();
-            cx.arc(mid, mid, rad * 1.04, 0, Math.PI * 2);
-            cx.fill();
-            cx.stroke();
-
-            for (const node of TOUCH_SENSORS) {
-              const x = mid + node.x * rad;
-              const y = mid + node.y * rad;
-              const r = node.r * rad;
-              const isHov = hov === node.id;
-              cx.fillStyle = isHov
-                ? pal.accent
-                : node.id === "C"
-                  ? pal.accentSoft
-                  : pal.surfaceElevated;
-              cx.strokeStyle = isHov ? pal.accent : pal.border;
-              cx.lineWidth = 1;
-              cx.beginPath();
-              cx.arc(x, y, r, 0, Math.PI * 2);
-              cx.fill();
-              cx.stroke();
-
-              cx.fillStyle = isHov ? pal.bg : pal.text;
-              cx.font = node.id === "C" ? "11px monospace" : "9px monospace";
-              const ox = node.id.length === 1 ? -3.5 : -6;
-              cx.fillText(node.id, x + ox, y + 3.5);
-            }
-          }}
-        />
-      </View>
-    </SurfaceCard>
-  );
-}
-
 /** BPM 节拍连点测速器。 */
 function BpmTapperCard() {
   const taps = signal<number[]>([]);
@@ -767,7 +631,7 @@ function BpmTapperCard() {
   );
 }
 
-/** 制谱工具面板（盘面变换 + 33 区触控面板 + BPM 测速 + 常用片段）。 */
+/** 制谱工具面板（盘面变换 + BPM 测速 + 常用片段）。 */
 function ToolsSection() {
   return (
     <View class="flex-col gap-4">
@@ -847,11 +711,6 @@ function ToolsSection() {
       </View>
 
       <View class="flex-col gap-2">
-        <SectionHeader title={t("tools.touchPad")} />
-        <TouchQuickPad />
-      </View>
-
-      <View class="flex-col gap-2">
         <SectionHeader title={t("tools.bpmTapper")} />
         <BpmTapperCard />
       </View>
@@ -883,12 +742,14 @@ function MediaSection() {
     <View class="flex-col gap-4">
       <View class="flex-col gap-2">
         <SectionHeader title={t("media.exportGroup")} />
-        <ActionButton
-          variant="primary"
-          icon="export"
-          label={t("media.exportVideo")}
-          onPress={() => exportOpen.set(true)}
-        />
+        <If when={!isWeb}>
+          <ActionButton
+            variant="primary"
+            icon="export"
+            label={t("media.exportVideo")}
+            onPress={() => exportOpen.set(true)}
+          />
+        </If>
         <ActionButton
           variant="tonal"
           icon="image"
@@ -896,13 +757,15 @@ function MediaSection() {
           onPress={() => coverModalOpen.set(true)}
         />
         <View class="flex-row gap-2">
-          <ActionButton
-            class="flex-1"
-            size="sm"
-            icon="music"
-            label={t("media.exportWav")}
-            onPress={() => { void exportWavDialog(); }}
-          />
+          <If when={!isWeb}>
+            <ActionButton
+              class="flex-1"
+              size="sm"
+              icon="music"
+              label={t("media.exportWav")}
+              onPress={() => { void exportWavDialog(); }}
+            />
+          </If>
           <ActionButton
             class="flex-1"
             size="sm"

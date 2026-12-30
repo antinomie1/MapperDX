@@ -224,6 +224,12 @@ pub struct WgpuChartRenderer {
     nearest_sampler: wgpu::Sampler,
     /// 4 个预绑定环形轮换 BindGroup（对应 `history_rot = 0..4`，零每帧分配）
     post_bind_groups: Option<[wgpu::BindGroup; 4]>,
+
+    // 可复用每帧实例与批次缓冲，避免播放期每帧堆分配抖动
+    packed_buf: Vec<SpriteInstanceGpu>,
+    note_runs_buf: Vec<(Option<u32>, u32, u32)>,
+    effect_runs_buf: Vec<(Option<u32>, u32, u32)>,
+    std_fw_particles_buf: Vec<StdFwParticleGpu>,
 }
 
 impl WgpuChartRenderer {
@@ -1224,6 +1230,10 @@ impl WgpuChartRenderer {
             post_sampler,
             nearest_sampler,
             post_bind_groups: None,
+            packed_buf: Vec::with_capacity(MAX_INSTANCES),
+            note_runs_buf: Vec::with_capacity(32),
+            effect_runs_buf: Vec::with_capacity(32),
+            std_fw_particles_buf: Vec::with_capacity(64),
         }
     }
 
@@ -1975,7 +1985,11 @@ impl WgpuChartRenderer {
             self.instance_capacity = new_cap;
         }
 
-        let mut packed = Vec::with_capacity(total_inst);
+        let mut packed = std::mem::take(&mut self.packed_buf);
+        packed.clear();
+        if packed.capacity() < total_inst {
+            packed.reserve(total_inst - packed.capacity());
+        }
         if let Some(hi) = hud_inst {
             packed.push(hi);
         }
@@ -1985,8 +1999,10 @@ impl WgpuChartRenderer {
         // 将主盘面精灵按纹理（内置图集 / 自定义图）连续分批；
         // 在 `judge_effect_start` 处切分，确保 Alpha 延迟外圈遮罩位于音符之上、判定特效之下
         let split_at = scene.judge_effect_start.min(scene.sprites.len());
-        let mut note_runs: Vec<(Option<u32>, u32, u32)> = Vec::new();
-        let mut effect_runs: Vec<(Option<u32>, u32, u32)> = Vec::new();
+        let mut note_runs = std::mem::take(&mut self.note_runs_buf);
+        let mut effect_runs = std::mem::take(&mut self.effect_runs_buf);
+        note_runs.clear();
+        effect_runs.clear();
         let main_base = packed.len() as u32;
         for (i, d) in scene.sprites.iter().enumerate() {
             let (gpu_inst, custom_idx) = self.convert_sprite(d, &scene.custom_images);
@@ -2008,6 +2024,7 @@ impl WgpuChartRenderer {
         if !packed.is_empty() {
             queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&packed));
         }
+        self.packed_buf = packed;
 
         // 更新 Alpha 29 滤镜后处理 Uniform
         let f = &scene.alpha_filter;
@@ -2064,7 +2081,8 @@ impl WgpuChartRenderer {
                     fade_mat: [sfw.burst_fade_start, sfw.burst_fade_end, 0.0, 0.0],
                 }),
             );
-            let mut particles: Vec<StdFwParticleGpu> = Vec::with_capacity(sfw.sprites.len());
+            let mut particles = std::mem::take(&mut self.std_fw_particles_buf);
+            particles.clear();
             let mut ranges = [(0u32, 0u32); 4];
             let order = [
                 StandardFireworkMaterial::Rainbow,
@@ -2091,7 +2109,8 @@ impl WgpuChartRenderer {
                 }
                 ranges[bi] = (start, particles.len() as u32);
             }
-            if !particles.is_empty() {
+            let drawn = !particles.is_empty();
+            if drawn {
                 queue.write_buffer(&self.std_fw_instance_buf, 0, bytemuck::cast_slice(&particles));
                 if let Some(layer_view) = &self.std_fw_layer_view {
                     let mut fw_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2136,10 +2155,9 @@ impl WgpuChartRenderer {
                         fw_pass.draw(0..6, ranges[3].0..ranges[3].1);
                     }
                 }
-                true
-            } else {
-                false
             }
+            self.std_fw_particles_buf = particles;
+            drawn
         } else {
             false
         };
@@ -2245,6 +2263,8 @@ impl WgpuChartRenderer {
                 }
             }
         }
+        self.note_runs_buf = note_runs;
+        self.effect_runs_buf = effect_runs;
 
         // ====================================================================
         // Pass 1.5a: Alpha SHATTER 3D 碎玻璃折射贴图（仅 shatter > 0.0001 时执行）

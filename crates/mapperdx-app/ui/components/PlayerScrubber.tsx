@@ -36,7 +36,7 @@ export function PlayerScrubber() {
     const clamped = Math.max(0, Math.min(dur, sec));
     dragSec.set(clamped);
     const now = Date.now();
-    if (force || now - lastSeekMs >= 24) {
+    if (force || now - lastSeekMs >= 8) {
       lastSeekMs = now;
       void seekTo(clamped);
     }

@@ -7,7 +7,6 @@ import {
   exportStatus,
   exportWavDialog,
   formatTimecode,
-  isWeb,
   loopRange,
   patchSettings,
   settings,
@@ -81,11 +80,6 @@ export function ExportModal() {
 
   const backendStatusText = () => {
     const p = probe();
-    if (isWeb) {
-      if (p.backend === "webcodecs") return t("export.webCodecsReady");
-      if (p.backend === "mediarecorder") return t("export.mediaRecorderReady");
-      return t("export.webGifOnly");
-    }
     if (!p.ffmpeg_available) return t("export.ffmpegMissing");
     if (p.backend === "linked") return t("export.ffmpegLinkedReady");
     return t("export.ffmpegBinaryReady");
@@ -119,8 +113,8 @@ export function ExportModal() {
               <ActionButton
                 variant="primary"
                 icon="export"
-                disabled={!isWeb && !probe().ffmpeg_available}
-                label={isWeb ? t("export.startWeb") : t("export.start")}
+                disabled={!probe().ffmpeg_available}
+                label={t("export.start")}
                 onPress={() => { void startVideoExportDialog(); }}
               />
             </If>
@@ -243,22 +237,20 @@ export function ExportModal() {
             <Text class="text-[14px] text-foreground">{t("export.loopRange")}</Text>
             <Text class="text-[13px] font-mono font-medium text-foreground">{rangeText()}</Text>
           </View>
-          <If when={!isWeb}>
-            <View class="h-px bg-border" />
-            <SwitchRow
-              label={t("export.hwDecode")}
-              checked={cfg().hw_decode_pv}
-              onChange={(v) => {
-                void patchSettings((s) => {
-                  s.export.hw_decode_pv = v;
-                });
-              }}
-            />
-          </If>
+          <View class="h-px bg-border" />
+          <SwitchRow
+            label={t("export.hwDecode")}
+            checked={cfg().hw_decode_pv}
+            onChange={(v) => {
+              void patchSettings((s) => {
+                s.export.hw_decode_pv = v;
+              });
+            }}
+          />
         </SurfaceCard>
 
         <If when={status().state === "running"}>
-          <SurfaceCard>
+          <SurfaceCard class="gap-1.5">
             <View class="flex-row items-center justify-between">
               <Text class="text-[13px] text-foreground">
                 {(() => {
@@ -281,6 +273,15 @@ export function ExportModal() {
                 style={{ width: `${progressPct()}%` }}
               />
             </View>
+            <If when={(() => { const st = status(); return st.state === "running" && Boolean(st.stage || st.encoder); })()}>
+              <Text class="text-[12px] font-mono text-muted-foreground">
+                {(() => {
+                  const st = status();
+                  if (st.state !== "running") return "";
+                  return [st.stage, st.encoder].filter(Boolean).join(" · ");
+                })()}
+              </Text>
+            </If>
           </SurfaceCard>
         </If>
 

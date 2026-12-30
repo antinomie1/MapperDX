@@ -71,8 +71,9 @@ pub struct SfxEvent {
 
 /// 从已解析谱面提取按时间排序且完成 4ms 同类去重的打击音事件表。
 ///
-/// 各事件增益面向已完成响度归一化的音色设计，保证叠加声（如 Answer+Tap、Touch+Hanabi）
-/// 与单声道事件（如 Touch、Slide）在听感上保持一致。
+/// 各事件默认通道比例为 Answer/Clock=0.80，其余打击音=0.30，
+/// 配合 `bgm_volume=0.30` / `sfx_volume=0.30` 输出均衡响度
+/// （有效值：BGM=0.30，Answer=0.24，其余=0.09）。
 pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
     let mut events = Vec::with_capacity(chart.notes.len() * 2);
 
@@ -85,7 +86,7 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                 events.push(SfxEvent {
                     time_sec: note.time_sec,
                     kind: SfxKind::Answer,
-                    gain: 0.68,
+                    gain: 0.80,
                 });
                 let kind = if note.is_break {
                     SfxKind::Break
@@ -97,7 +98,7 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                 events.push(SfxEvent {
                     time_sec: note.time_sec,
                     kind,
-                    gain: 0.80,
+                    gain: 0.30,
                 });
             }
             NoteKind::Hold => {
@@ -107,7 +108,7 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                 events.push(SfxEvent {
                     time_sec: note.time_sec,
                     kind: SfxKind::Answer,
-                    gain: 0.68,
+                    gain: 0.80,
                 });
                 events.push(SfxEvent {
                     time_sec: note.time_sec,
@@ -118,13 +119,13 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                     } else {
                         SfxKind::Tap
                     },
-                    gain: 0.80,
+                    gain: 0.30,
                 });
                 if note.hold_sec > 0.05 {
                     events.push(SfxEvent {
                         time_sec: note.time_sec + note.hold_sec,
                         kind: SfxKind::Answer,
-                        gain: 0.58,
+                        gain: 0.80,
                     });
                 }
             }
@@ -132,22 +133,33 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                 if !note.counts_for_score() {
                     continue;
                 }
+                events.push(SfxEvent {
+                    time_sec: note.time_sec,
+                    kind: SfxKind::Answer,
+                    gain: 0.80,
+                });
+                events.push(SfxEvent {
+                    time_sec: note.time_sec,
+                    kind: SfxKind::Touch,
+                    gain: 0.30,
+                });
                 if note.is_hanabi {
+                    let fx_time = if note.kind == NoteKind::TouchHold && note.hold_sec > 0.0 {
+                        note.time_sec + note.hold_sec
+                    } else {
+                        note.time_sec
+                    };
                     events.push(SfxEvent {
-                        time_sec: note.time_sec,
-                        kind: SfxKind::Touch,
-                        gain: 0.85,
-                    });
-                    events.push(SfxEvent {
-                        time_sec: note.time_sec,
+                        time_sec: fx_time,
                         kind: SfxKind::Hanabi,
-                        gain: 0.68,
+                        gain: 0.30,
                     });
-                } else {
+                }
+                if note.kind == NoteKind::TouchHold && note.hold_sec > 0.05 {
                     events.push(SfxEvent {
-                        time_sec: note.time_sec,
-                        kind: SfxKind::Touch,
-                        gain: 0.98,
+                        time_sec: note.time_sec + note.hold_sec,
+                        kind: SfxKind::Answer,
+                        gain: 0.80,
                     });
                 }
             }
@@ -156,7 +168,7 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                     events.push(SfxEvent {
                         time_sec: note.time_sec,
                         kind: SfxKind::Answer,
-                        gain: 0.68,
+                        gain: 0.80,
                     });
                     events.push(SfxEvent {
                         time_sec: note.time_sec,
@@ -167,7 +179,7 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                         } else {
                             SfxKind::Tap
                         },
-                        gain: 0.80,
+                        gain: 0.30,
                     });
                 }
                 for tr in &note.slides {
@@ -181,7 +193,7 @@ pub fn build_sfx_events(chart: &Chart) -> Vec<SfxEvent> {
                         } else {
                             SfxKind::Slide
                         },
-                        gain: if tr.is_break { 0.98 } else { 0.96 },
+                        gain: 0.30,
                     });
                 }
             }

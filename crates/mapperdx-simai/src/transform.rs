@@ -319,6 +319,62 @@ pub fn time_to_cursor(chart: &Chart, time_sec: f64) -> Option<(usize, usize)> {
     Some((tp.span.byte_start, tp.span.line))
 }
 
+/// 收集每个含音符时刻在编辑器中的 0-based 范围：`[time_sec, start_line, start_col, end_line, end_col]`。
+///
+/// 供播放跟随高亮与自动滚动复用（单次 O(N) 扫描，桌面与 Web 共享单一真源）。
+pub fn collect_follow_spans(text: &str, chart: &Chart) -> Vec<[f64; 5]> {
+    let mut out = Vec::with_capacity(chart.timing_points.len());
+    let len = text.len();
+    let mut byte_cursor = 0usize;
+    let mut line = 0usize;
+    let mut col = 0usize;
+
+    let advance = |target: usize, byte_cursor: &mut usize, line: &mut usize, col: &mut usize| {
+        if target <= *byte_cursor {
+            return;
+        }
+        let end = target.min(len);
+        for ch in text[*byte_cursor..end].chars() {
+            if ch == '\n' {
+                *line += 1;
+                *col = 0;
+            } else {
+                *col += 1;
+            }
+        }
+        *byte_cursor = end;
+    };
+
+    for tp in &chart.timing_points {
+        if tp.note_indices.is_empty() || tp.span.byte_end <= tp.span.byte_start {
+            continue;
+        }
+        let mut s = tp.span.byte_start.min(len);
+        let mut e = tp.span.byte_end.min(len);
+        while s < len && !text.is_char_boundary(s) {
+            s += 1;
+        }
+        while e > s && !text.is_char_boundary(e) {
+            e -= 1;
+        }
+        if e <= s {
+            continue;
+        }
+        // 回退时重置游标（通常按字节递增，不会触发）
+        if s < byte_cursor {
+            byte_cursor = 0;
+            line = 0;
+            col = 0;
+        }
+        advance(s, &mut byte_cursor, &mut line, &mut col);
+        let (sl, sc) = (line, col);
+        advance(e, &mut byte_cursor, &mut line, &mut col);
+        let (el, ec) = (line, col);
+        out.push([tp.time_sec, sl as f64, sc as f64, el as f64, ec as f64]);
+    }
+    out
+}
+
 /// 书签条目（从 `|| #名称` 或 `|| @名称` 注释行提取）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

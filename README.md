@@ -1,6 +1,6 @@
 # MapperDX
 
-基于 Rust 构建的轻量级跨平台 maimaiDX 谱面编辑器与实时预览工具。
+基于 Rust 构建的跨平台 maimaiDX 谱面编辑器与实时预览工具。
 
 ## 模块架构
 
@@ -23,7 +23,7 @@ assets/                  # 皮肤贴图、背景与引导资源、判定与烟�
 
 ## 构建与运行
 
-需要 Rust 工具链（2024 Edition）；Linux 桌面构建需要 GTK 4 与 Pango 开发包；视频导出与媒体工具需要系统 `PATH` 中存在 `ffmpeg`；构建界面字节码无需安装 Node.js。
+需要 Rust 工具链（2024 Edition）；Linux 桌面构建需要 GTK 4 与 Pango 开发包。
 
 ```bash
 # 运行全工作区测试
@@ -50,8 +50,6 @@ python3 -m http.server 8080  # 访问 http://localhost:8080/examples/web-player/
 bash examples/web-editor/build.sh
 python3 -m http.server 8080  # 访问 http://localhost:8080/examples/web-editor/
 ```
-
-推送到 `main` 后 GitHub Actions 会自动部署网页编辑器到 GitHub Pages：<https://antinomie1.github.io/MapperDX/examples/web-editor/>。
 
 ## 许可证与版权声明
 

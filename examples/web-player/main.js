@@ -46,112 +46,49 @@ let showGrid = false;
 let sfxEnabled = true;
 let alphaEnabled = false;
 
-// Web Audio API 时钟 + 响度归一化与街机打击音缓存
-const SFX_TARGET_K_RMS = 10 ** (-13.5 / 20);
+// Web Audio API 时钟 + 街机打击音缓存（SFX 保持原始电平，BGM 峰值归一化）
 const SFX_LOOKAHEAD_SEC = 0.045;
-const DEFAULT_BGM_VOLUME = 0.8;
-const DEFAULT_SFX_VOLUME = 0.75;
+const DEFAULT_BGM_VOLUME = 0.30;
+const DEFAULT_SFX_VOLUME = 0.30;
 let audioCtx = null;
 let audioBuffer = null;
 let audioSource = null;
 let bgmGainNode = null;
+let bgmNormGain = 1.0;
 let sfxBusGain = null;
-let sfxLimiter = null;
-let masterLimiter = null;
 let clockBaseWall = 0;
 let clockBaseSong = 0;
+let smoothSongPos = -1;
+let smoothWallMs = 0;
 let sfxEvents = [];
 let nextSfxIdx = 0;
 let sfxDecodePromise = null;
 const sfxRawMap = new Map();
 const sfxBufferMap = new Map();
-const sfxNormGainMap = new Map();
 const activeSfxSources = new Set();
 const assetCache = new Map();
 
-function computeSfxNormGain(buffer) {
+function computeBgmPeakNormGain(buffer) {
   const chCount = buffer.numberOfChannels;
   const frames = buffer.length;
-  const sr = buffer.sampleRate;
-  if (chCount === 0 || frames === 0 || sr <= 0) return 1.0;
-
-  // ITU-R BS.1770-4 K 加权（高频搁架 + 高通）
-  const k1 = Math.tan((Math.PI * 1681.974450955533) / sr);
-  const vh = 10 ** (3.999843853973347 / 20);
-  const vb = vh ** 0.4996667741545416;
-  const q1 = 0.7071752369554196;
-  const a01 = 1 + k1 / q1 + k1 * k1;
-  const s1b0 = (vh + (vb * k1) / q1 + k1 * k1) / a01;
-  const s1b1 = (2 * (k1 * k1 - vh)) / a01;
-  const s1b2 = (vh - (vb * k1) / q1 + k1 * k1) / a01;
-  const s1a1 = (2 * (k1 * k1 - 1)) / a01;
-  const s1a2 = (1 - k1 / q1 + k1 * k1) / a01;
-
-  const k2 = Math.tan((Math.PI * 38.13547087602444) / sr);
-  const q2 = 0.5003270373238773;
-  const a02 = 1 + k2 / q2 + k2 * k2;
-  const s2b0 = 1 / a02;
-  const s2b1 = -2 / a02;
-  const s2b2 = 1 / a02;
-  const s2a1 = (2 * (k2 * k2 - 1)) / a02;
-  const s2a2 = (1 - k2 / q2 + k2 * k2) / a02;
-
-  const power = new Float64Array(frames);
   let peak = 0;
   for (let c = 0; c < chCount; c++) {
     const data = buffer.getChannelData(c);
-    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-    let hx1 = 0, hx2 = 0, hy1 = 0, hy2 = 0;
     for (let i = 0; i < frames; i++) {
-      const x0 = data[i];
-      const ax = Math.abs(x0);
+      const ax = Math.abs(data[i]);
       if (ax > peak) peak = ax;
-      const y0 = s1b0 * x0 + s1b1 * x1 + s1b2 * x2 - s1a1 * y1 - s1a2 * y2;
-      x2 = x1; x1 = x0; y2 = y1; y1 = y0;
-      const h0 = s2b0 * y0 + s2b1 * hx1 + s2b2 * hx2 - s2a1 * hy1 - s2a2 * hy2;
-      hx2 = hx1; hx1 = y0; hy2 = hy1; hy1 = h0;
-      power[i] += h0 * h0;
     }
   }
   if (peak <= 1e-6) return 1.0;
-
-  const win = Math.max(1, Math.round(sr * 0.075));
-  let sum = 0;
-  let best = 0;
-  for (let i = 0; i < frames; i++) {
-    const p = power[i] / chCount;
-    sum += p;
-    if (i >= win) sum -= power[i - win] / chCount;
-    if (i + 1 >= win && sum > best) best = sum;
-  }
-  const mean = frames < win ? sum / frames : best / win;
-  const kRms = Math.sqrt(Math.max(0, mean));
-  if (kRms <= 1e-6) return 1.0;
-  return Math.min(Math.max(SFX_TARGET_K_RMS / kRms, 0.25), 2.0, 1.0 / peak);
+  return Math.min(4.0, 1.0 / Math.max(peak, 1e-4));
 }
 
 function ensureAudioCtx() {
   if (!audioCtx) {
     audioCtx = new AudioContext();
-    masterLimiter = audioCtx.createDynamicsCompressor();
-    masterLimiter.threshold.value = -2;
-    masterLimiter.knee.value = 4;
-    masterLimiter.ratio.value = 12;
-    masterLimiter.attack.value = 0.002;
-    masterLimiter.release.value = 0.06;
-    masterLimiter.connect(audioCtx.destination);
-
-    sfxLimiter = audioCtx.createDynamicsCompressor();
-    sfxLimiter.threshold.value = -6;
-    sfxLimiter.knee.value = 6;
-    sfxLimiter.ratio.value = 12;
-    sfxLimiter.attack.value = 0.002;
-    sfxLimiter.release.value = 0.08;
-    sfxLimiter.connect(masterLimiter);
-
     sfxBusGain = audioCtx.createGain();
     sfxBusGain.gain.value = sfxEnabled ? DEFAULT_SFX_VOLUME : 0;
-    sfxBusGain.connect(sfxLimiter);
+    sfxBusGain.connect(audioCtx.destination);
   }
   if (audioCtx.state === "suspended") void audioCtx.resume();
   return audioCtx;
@@ -218,7 +155,6 @@ async function decodeSfxBuffers() {
       try {
         const decoded = await ctx.decodeAudioData(raw.slice(0));
         sfxBufferMap.set(key, decoded);
-        sfxNormGainMap.set(key, computeSfxNormGain(decoded));
       } catch {
         // ignore
       }
@@ -253,7 +189,7 @@ function flushSfxUpTo(sec) {
     const src = audioCtx.createBufferSource();
     const gain = audioCtx.createGain();
     src.buffer = buf;
-    gain.gain.value = (gainVal ?? 0.85) * (sfxNormGainMap.get(kind) ?? 1.0);
+    gain.gain.value = gainVal ?? 0.30;
     src.connect(gain);
     gain.connect(sfxBusGain);
     activeSfxSources.add(src);
@@ -299,16 +235,29 @@ function stopAudioNode() {
 
 function currentSongTime() {
   if (!isPlaying) return playheadSec;
-  if (audioCtx && audioBuffer && audioSource) {
-    return clockBaseSong + (audioCtx.currentTime - clockBaseWall) * playbackRate;
+  const nowMs = performance.now();
+  const raw =
+    audioCtx && audioBuffer && audioSource
+      ? clockBaseSong + (audioCtx.currentTime - clockBaseWall) * playbackRate
+      : clockBaseSong + ((nowMs - clockBaseWall) / 1000) * playbackRate;
+  if (smoothSongPos < 0) {
+    smoothSongPos = raw;
+    smoothWallMs = nowMs;
+    return raw;
   }
-  return clockBaseSong + ((performance.now() - clockBaseWall) / 1000) * playbackRate;
+  const dt = Math.min(0.05, Math.max(0, (nowMs - smoothWallMs) / 1000));
+  smoothWallMs = nowMs;
+  const predicted = smoothSongPos + dt * playbackRate;
+  const err = raw - predicted;
+  smoothSongPos = Math.abs(err) > 0.045 ? raw : Math.max(smoothSongPos, predicted + err * 0.08);
+  return smoothSongPos;
 }
 
 function startPlayback() {
   if (!player) return;
   if (playheadSec >= durationSec - 0.02) playheadSec = 0;
   stopAudioNode();
+  smoothSongPos = -1;
   isPlaying = true;
   $("btnPlay").textContent = "暂停";
   syncSfxCursor(playheadSec);
@@ -322,11 +271,11 @@ function startPlayback() {
     const ctx = ensureAudioCtx();
     const src = ctx.createBufferSource();
     const gain = ctx.createGain();
-    gain.gain.value = DEFAULT_BGM_VOLUME;
+    gain.gain.value = DEFAULT_BGM_VOLUME * bgmNormGain;
     src.buffer = audioBuffer;
     src.playbackRate.value = playbackRate;
     src.connect(gain);
-    gain.connect(masterLimiter || ctx.destination);
+    gain.connect(ctx.destination);
     const offset = Math.max(0, Math.min(audioBuffer.duration, playheadSec));
     clockBaseWall = ctx.currentTime;
     clockBaseSong = offset;
@@ -404,6 +353,7 @@ function syncCanvasSize() {
 async function decodeAndSetAudio(arrayBuffer) {
   const ctx = ensureAudioCtx();
   audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+  bgmNormGain = computeBgmPeakNormGain(audioBuffer);
   durationSec = Math.max(player.duration_sec(), audioBuffer.duration);
   updateTimeUi(playheadSec);
 }
@@ -470,6 +420,7 @@ async function loadChartFilesBatch(entries) {
     playheadSec = 0;
     if (items.length > 1) {
       audioBuffer = null;
+      bgmNormGain = 1.0;
       player.clear_background();
       player.clear_custom_images();
     }
@@ -515,6 +466,7 @@ async function tryLoadFromUrl(chartParam, silentIfMissing = false) {
   pausePlayback();
   playheadSec = 0;
   audioBuffer = null;
+  bgmNormGain = 1.0;
   player.clear_background();
   player.clear_custom_images();
 
