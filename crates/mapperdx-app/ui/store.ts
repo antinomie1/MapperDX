@@ -103,10 +103,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   muri: {
     static_tap_on_slide_ms: 200,
     tap_on_slide_warning_ms: 150,
-    slide_head_tap_ms: 150,
+    slide_head_tap_ms: 200,
     overlap_threshold_ms: 33.33,
     hand_radius_px: 30,
-    hand_cluster_max_px: 180,
     hand_radius_wifi_px: 100,
     release_delay_sec: 1 / 60,
     slide_leading_sec: 5 / 60,
@@ -381,7 +380,7 @@ export async function bootStore(): Promise<void> {
 
   const init = (await host.call("app.init", {})) as InitPayload;
   applyInitPayload(init);
-  if (init.settings.library_dir) {
+  if (!isWeb && init.settings.library_dir) {
     void scanLibrary(init.settings.library_dir);
   }
 }

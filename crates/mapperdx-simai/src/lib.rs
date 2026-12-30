@@ -13,6 +13,7 @@ pub mod geometry;
 pub mod model;
 pub mod parser;
 pub mod sfx;
+pub mod slide_geom;
 pub mod stats;
 pub mod transform;
 

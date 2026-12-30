@@ -12,14 +12,12 @@ pub struct MuriConfig {
     pub static_tap_on_slide_ms: f64,
     /// 撞尾无理严重/警告分界线（毫秒，默认 150ms）
     pub tap_on_slide_warning_ms: f64,
-    /// 外键无理（滑星启动与外键冲突）提前判定窗口（毫秒，默认 150ms）
+    /// 外键无理（滑星启动与外键冲突）提前判定窗口（毫秒，默认 200ms）
     pub slide_head_tap_ms: f64,
     /// 叠键无理最大时间间隔（毫秒，默认 33.3ms ≈ 2 帧）
     pub overlap_threshold_ms: f64,
     /// 单手触点半径（基于 1080px 参考画布，默认 30px，范围 0..=60px）
     pub hand_radius_px: f64,
-    /// 单手可同时覆盖的多点最大半径（1080px 参考画布，默认 180px）
-    pub hand_cluster_max_px: f64,
     /// Wifi 滑星手部扇形半径（1080px 参考画布，默认 100px）
     pub hand_radius_wifi_px: f64,
     /// 音符结束后的松手延迟（秒，默认 1 帧 = 1/60s）
@@ -39,10 +37,9 @@ impl Default for MuriConfig {
         Self {
             static_tap_on_slide_ms: 200.0,
             tap_on_slide_warning_ms: 150.0,
-            slide_head_tap_ms: 150.0,
+            slide_head_tap_ms: 200.0,
             overlap_threshold_ms: 2.0 / 60.0 * 1000.0,
             hand_radius_px: 30.0,
-            hand_cluster_max_px: 180.0,
             hand_radius_wifi_px: 100.0,
             release_delay_sec: 3.0 / JUDGE_TPS,
             slide_leading_sec: 15.0 / JUDGE_TPS,
@@ -62,10 +59,6 @@ impl MuriConfig {
 
     pub fn hand_radius_norm(&self) -> f64 {
         Self::px_to_norm(self.hand_radius_px.clamp(0.0, 60.0))
-    }
-
-    pub fn hand_cluster_max_norm(&self) -> f64 {
-        Self::px_to_norm(self.hand_cluster_max_px.max(60.0))
     }
 
     pub fn wifi_radius_norm(&self) -> f64 {

@@ -594,20 +594,8 @@ export function SettingsModal() {
 
             <View class="flex-col gap-2">
               <SectionHeader title={t("about.info")} />
-              <SurfaceCard class="gap-2.5">
+              <SurfaceCard>
                 <View class="flex-row items-center justify-between">
-                  <Text class="text-[13px] text-muted-foreground">{t("about.author")}</Text>
-                  <Text class="text-[13px] font-mono text-foreground">antinomie1</Text>
-                </View>
-                <View class="flex-row items-center justify-between">
-                  <Text class="text-[13px] text-muted-foreground">{t("about.license")}</Text>
-                  <Text class="text-[13px] font-mono text-foreground">GPL-3.0</Text>
-                </View>
-                <View class="flex-row items-center justify-between">
-                  <Text class="text-[13px] text-muted-foreground">{t("about.stack")}</Text>
-                  <Text class="text-[13px] font-mono text-foreground">Rust · nsh · wgpu</Text>
-                </View>
-                <View class="flex-row items-center justify-between pt-1 border-t border-border">
                   <Text class="text-[13px] text-muted-foreground">{t("about.repo")}</Text>
                   <ActionButton
                     size="sm"

@@ -313,8 +313,5 @@ export const zhCN: Record<string, string> = {
   // About
   "about.description": "轻量、跨平台的 maimaiDX 谱面编辑器与实时预览播放器，桌面端与网页端共享核心与界面。",
   "about.info": "项目信息",
-  "about.author": "作者",
-  "about.license": "开源协议",
-  "about.stack": "技术栈",
   "about.repo": "GitHub 仓库",
 };

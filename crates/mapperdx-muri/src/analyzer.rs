@@ -1,10 +1,13 @@
 //! 静态与动态 180 TPS 无理分析核心算法。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use mapperdx_simai::geometry::{
-    PadId, SampledPath, Vec2, endpoint_pos, hit_pads, pad_center, sample_slide_track,
-    wifi_endpoints,
+    PadId, SampledPath, Vec2, hit_pads, pad_center, pad_radius, sample_slide_track, wifi_endpoints,
+    wrap_lane,
+};
+use mapperdx_simai::slide_geom::{
+    CanonicalSlide, StarSample, canonical_slide, segment_fractions, slide_geom_table,
 };
 use mapperdx_simai::{Chart, Note, NoteKind, SlideEndpoint, SlideTrack};
 
@@ -25,7 +28,10 @@ fn head_endpoint(n: &Note) -> Option<SlideEndpoint> {
 }
 
 fn playable_tracks(n: &Note) -> impl Iterator<Item = (usize, &SlideTrack)> {
-    n.slides.iter().enumerate().filter(|(_, tr)| !tr.is_fake && !tr.is_mine)
+    n.slides
+        .iter()
+        .enumerate()
+        .filter(|(_, tr)| !tr.is_fake && !tr.is_mine)
 }
 
 fn endpoint_pad(ep: SlideEndpoint) -> Option<PadId> {
@@ -165,11 +171,112 @@ pub fn analyze_muri(chart: &Chart, config: &MuriConfig) -> MuriReport {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.span.byte_start.cmp(&b.span.byte_start))
     });
+    let mut last_overlap = None;
+    report.diagnostics.retain(|d| {
+        if d.kind != MuriKind::Overlap {
+            return true;
+        }
+        let time = (d.time_sec * 1e6).round() as i64;
+        last_overlap.replace(time) != Some(time)
+    });
     report.recompute_summary();
     report
 }
 
-/// 静态检测：叠键、撞尾、外键无理。
+const EPS: f64 = 1e-9;
+const TAP_WINDOW: f64 = 27.0 / JUDGE_TPS;
+
+/// 滑轨分区阈值同时包含内外圈，只取沿切线进入 A 区的点，排除离开原区的动作。
+fn button_at_entry(slide: &CanonicalSlide, threshold: f32, start: u8) -> Option<SlideEndpoint> {
+    let index = threshold as f64 * (slide.samples.len() - 1) as f64;
+    let i = (index as usize).min(slide.samples.len() - 2);
+    let point = |s: &StarSample| Vec2::new(s.x as f64, s.y as f64).scale(1.0 / 240.0);
+    let a = point(&slide.samples[i]);
+    let b = point(&slide.samples[i + 1]);
+    let pos = a.lerp(b, index - i as f64);
+    for lane in 1..=8 {
+        let pad = PadId {
+            ring: 'A',
+            index: lane,
+        };
+        let offset = pad_center(pad).sub(pos);
+        if offset.dot(b.sub(a)) > 0.0
+            && offset.len() <= pad_radius(pad) + MuriConfig::px_to_norm(30.0)
+        {
+            return Some(SlideEndpoint::Button(wrap_lane(
+                i32::from(start) + i32::from(lane) - 1,
+            )));
+        }
+    }
+    None
+}
+
+/// 返回各外键入区时间和末段临界时刻。扩展轨迹没有标准分区，沿用实际终点。
+fn slide_entries(track: &SlideTrack, start: f64) -> (Vec<(SlideEndpoint, f64)>, f64) {
+    let mut entries = Vec::new();
+    let end = start + track.duration_sec;
+    let Some(ep) = track.end_endpoint() else {
+        return (entries, end);
+    };
+    if track.is_wifi() {
+        let critical =
+            start + track.duration_sec * slide_geom_table().wifi_1w5.critical_proportion as f64;
+        entries.extend(
+            wifi_endpoints(ep)
+                .into_iter()
+                .flatten()
+                .map(|e| (e, critical)),
+        );
+        return (entries, critical);
+    }
+    let Some(slides) = track
+        .segments
+        .iter()
+        .map(canonical_slide)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return (vec![(ep, end)], end);
+    };
+    let parts = segment_fractions(track, slides.iter().map(|s| s.samples.as_slice()));
+    let mut critical = end;
+    for ((seg, slide), (offset, duration)) in track.segments.iter().zip(slides).zip(parts) {
+        let time =
+            |fraction: f32| start + (offset + duration * fraction as f64) * track.duration_sec;
+        critical = time(slide.critical_proportion);
+        for area in slide.areas.iter().skip(1) {
+            if let Some(button) = button_at_entry(slide, area.threshold, seg.start.lane_or_zero()) {
+                entries.push((button, time(area.threshold)));
+            }
+        }
+    }
+    (entries, critical)
+}
+
+fn overlap(target: &Note, cause: &Note, pad: PadId) -> MuriDiagnostic {
+    let delta_ms = (target.time_sec - cause.time_sec) * 1000.0;
+    MuriDiagnostic {
+        kind: MuriKind::Overlap,
+        level: MuriAlertLevel::Muri,
+        time_sec: target.time_sec,
+        note_id: target.id,
+        cause_note_id: Some(cause.id),
+        span: target.span,
+        delta_ms: Some(delta_ms),
+        pad: Some(pad),
+        title: format!("{pad} 叠键无理"),
+        detail: format!(
+            "\"{}\" (L{},C{}) 与 \"{}\" (L{},C{}) 在 {pad} 重叠",
+            target.raw,
+            target.span.line,
+            target.span.col,
+            cause.raw,
+            cause.span.line,
+            cause.span.col
+        ),
+    }
+}
+
+/// 叠键按传感器判断，滑轨碰撞则区分外键和 Touch。
 fn run_static_checks(
     notes: &[&Note],
     touch_slide_heads: &HashMap<usize, usize>,
@@ -178,154 +285,133 @@ fn run_static_checks(
 ) {
     let overlap_sec = cfg.overlap_threshold_ms / 1000.0;
     let collide_sec = cfg.static_tap_on_slide_ms / 1000.0;
+    let extra = (collide_sec - TAP_WINDOW).max(0.0);
     let collide_warn_sec = cfg.tap_on_slide_warning_ms / 1000.0;
     let head_tap_sec = cfg.slide_head_tap_ms / 1000.0;
-
-    // 外键和 Touch 即使点亮同一传感器，也属于不同的判定队列。
     let mut events: HashMap<SlideEndpoint, Vec<&Note>> = HashMap::new();
+    let mut occupied: [Option<(&Note, f64)>; 33] = [None; 33];
     for &n in notes {
-        if let Some(ep) = head_endpoint(n) {
-            events.entry(ep).or_default().push(n);
-        }
-    }
-
-    // 1A. 同键或同触控区叠键
-    for (&ep, evs) in &events {
-        let pad = endpoint_pad(ep);
-        for i in 0..evs.len() {
-            let a = evs[i];
-            let hold = matches!(a.kind, NoteKind::Hold | NoteKind::TouchHold);
-            let a_end = if hold { a.time_sec + a.hold_sec } else { a.time_sec };
-            for &b in &evs[i + 1..] {
-                let dt = b.time_sec - a.time_sec;
-                let inside_hold = hold
-                    && a.hold_sec > 1.0 / 60.0
-                    && b.time_sec < a_end + overlap_sec;
-                if dt <= overlap_sec || inside_hold {
-                    let delta_ms = (b.time_sec - a.time_sec) * 1000.0;
-                    out.push(MuriDiagnostic {
-                        kind: MuriKind::Overlap,
-                        level: MuriAlertLevel::Muri,
-                        time_sec: b.time_sec,
-                        note_id: b.id,
-                        cause_note_id: Some(a.id),
-                        span: b.span,
-                        delta_ms: Some(delta_ms),
-                        pad,
-                        title: format!("{} 叠键无理", endpoint_label(ep)),
-                        detail: format!(
-                            "\"{}\" (L{},C{}) 与 \"{}\" (L{},C{}) 在{}重叠 ({:+.0} ms)",
-                            b.raw, b.span.line, b.span.col, a.raw, a.span.line, a.span.col, endpoint_label(ep), delta_ms
-                        ),
-                    });
-                } else if b.time_sec > a_end + overlap_sec {
-                    break;
-                }
-            }
-        }
-    }
-
-    // 1B. 撞尾无理（TapOnSlide）与外键无理（SlideHeadTap）
-    for &slide_note in notes {
-        if slide_note.kind != NoteKind::Slide {
+        let Some(ep) = head_endpoint(n) else { continue };
+        events.entry(ep).or_default().push(n);
+        let Some(pad) = endpoint_pad(ep) else {
             continue;
+        };
+        let prev = &mut occupied[pad.dense_index()];
+        if let Some((cause, end)) = *prev
+            && n.time_sec <= end + overlap_sec + EPS
+        {
+            out.push(overlap(n, cause, pad));
         }
-        let companion_head = touch_slide_heads.get(&slide_note.id).copied();
-        for (_, track) in playable_tracks(slide_note) {
-            let slide_start = track.start_time(slide_note.time_sec);
-            let slide_end = track.end_time(slide_note.time_sec);
+        let end = n.time_sec + n.hold_sec;
+        if prev.is_none_or(|(_, old)| end > old) {
+            *prev = Some((n, end));
+        }
+    }
 
-            if let Some(start) = track.segments.first().map(|s| s.start)
-                && let Some(targets) = events.get(&start)
-            {
-                for &target in targets {
-                    if target.id == slide_note.id || companion_head == Some(target.id) {
-                        continue;
-                    }
-                    // 启动时可顺手打同键；只有晚至少一个判定帧的音符才可能被提前蹭到。
-                    let delay = target.time_sec - slide_start;
-                    if (1.0 / JUDGE_TPS..=head_tap_sec).contains(&delay) {
-                        let level = if delay <= 0.050 {
-                            MuriAlertLevel::Muri
-                        } else {
-                            MuriAlertLevel::Warning
-                        };
-                        let delta_ms = -delay * 1000.0;
-                        out.push(MuriDiagnostic {
-                            kind: MuriKind::SlideHeadTap,
-                            level,
-                            time_sec: target.time_sec,
-                            note_id: target.id,
-                            cause_note_id: Some(slide_note.id),
-                            span: target.span,
-                            delta_ms: Some(delta_ms),
-                            pad: endpoint_pad(start),
-                            title: format!("{} 外键无理", endpoint_label(start)),
-                            detail: format!(
-                                "\"{}\" (L{},C{}) 可能被滑星 \"{}\" (L{},C{}) 启动蹭到 ({:+.0} ms)",
-                                target.raw,
-                                target.span.line,
-                                target.span.col,
-                                slide_note.raw,
-                                slide_note.span.line,
-                                slide_note.span.col,
-                                delta_ms
-                            ),
-                        });
-                    }
-                }
-            }
-
-            let Some(end) = track.end_endpoint() else {
+    for &slide in notes {
+        let companion = touch_slide_heads.get(&slide.id).copied();
+        for (_, track) in playable_tracks(slide) {
+            let Some(first) = track.segments.first() else {
                 continue;
             };
-            // Wifi 终点同时覆盖相邻两键。
-            let ends = if track.is_wifi() {
-                wifi_endpoints(end)
-            } else {
-                [Some(end), None, None]
-            };
-            for end in ends.into_iter().flatten() {
-                let Some(targets) = events.get(&end) else {
+            let start = track.start_time(slide.time_sec);
+            let end = track.end_time(slide.time_sec);
+            let (entries, critical) = slide_entries(track, start);
+            let head = first.start;
+            let extended = track.uses_extended_geometry();
+            let has_tap = events.get(&head).is_some_and(|targets| {
+                let i = targets.partition_point(|n| n.time_sec < start - EPS);
+                targets[i..]
+                    .iter()
+                    .take_while(|n| n.time_sec <= start + EPS)
+                    .any(|n| matches!(n.kind, NoteKind::Tap | NoteKind::Slide))
+            });
+            let last_index = entries.len();
+            let contacts = std::iter::once((head, start)).chain(entries);
+            for (i, (ep, enter)) in contacts.enumerate() {
+                let Some(targets) = events.get(&ep) else {
                     continue;
                 };
-                for &target in targets {
-                    if target.id == slide_note.id || companion_head == Some(target.id) {
+                let is_head = i == 0;
+                let from = if is_head {
+                    start + 1.0 / JUDGE_TPS
+                } else if extended {
+                    enter - collide_sec
+                } else {
+                    (enter - extra).max(start + 1.0 / JUDGE_TPS)
+                };
+                let until = enter + if is_head { head_tap_sec } else { collide_sec };
+                let last = !is_head && (track.is_wifi() || i == last_index);
+                let occupied_until = if last { end + extra } else { until };
+                let begin = targets.partition_point(|n| n.time_sec + EPS < from);
+                for &target in &targets[begin..] {
+                    if target.time_sec > until.max(occupied_until) + EPS {
+                        break;
+                    }
+                    if target.id == slide.id || companion == Some(target.id) {
                         continue;
                     }
-                    let delta = slide_end - target.time_sec;
-                    if delta.abs() <= collide_sec {
-                        let level = if delta.abs() <= collide_warn_sec {
-                            MuriAlertLevel::Muri
-                        } else {
-                            MuriAlertLevel::Warning
-                        };
-                        let delta_ms = delta * 1000.0;
-                        out.push(MuriDiagnostic {
-                            kind: MuriKind::TapOnSlide,
-                            level,
-                            time_sec: target.time_sec,
-                            note_id: target.id,
-                            cause_note_id: Some(slide_note.id),
-                            span: target.span,
-                            delta_ms: Some(delta_ms),
-                            pad: endpoint_pad(end),
-                            title: format!("{} 撞尾无理", endpoint_label(end)),
-                            detail: format!(
-                                "\"{}\" (L{},C{}) 可能被滑星 \"{}\" (L{},C{}) 尾端蹭到 ({:+.0} ms)",
-                                target.raw,
-                                target.span.line,
-                                target.span.col,
-                                slide_note.raw,
-                                slide_note.span.line,
-                                slide_note.span.col,
-                                delta_ms
-                            ),
-                        });
+                    let delay = target.time_sec - enter;
+                    if target.time_sec > until + EPS {
+                        if target.time_sec > critical + collide_sec + EPS
+                            && let Some(pad) = endpoint_pad(ep)
+                        {
+                            out.push(overlap(target, slide, pad));
+                        }
+                        continue;
                     }
+                    let (kind, source, warn) = if is_head {
+                        (
+                            MuriKind::SlideHeadTap,
+                            "启动",
+                            (!has_tap && delay <= 0.050 + EPS) || delay + EPS >= TAP_WINDOW,
+                        )
+                    } else {
+                        (
+                            MuriKind::TapOnSlide,
+                            "轨迹",
+                            delay.abs() > collide_warn_sec + EPS,
+                        )
+                    };
+                    let level = if target.is_ex || warn {
+                        MuriAlertLevel::Warning
+                    } else {
+                        MuriAlertLevel::Muri
+                    };
+                    let delta_ms = -delay * 1000.0;
+                    out.push(MuriDiagnostic {
+                        kind,
+                        level,
+                        time_sec: target.time_sec,
+                        note_id: target.id,
+                        cause_note_id: Some(slide.id),
+                        span: target.span,
+                        delta_ms: Some(delta_ms),
+                        pad: endpoint_pad(ep),
+                        title: format!("{} {}", endpoint_label(ep), kind.label_zh()),
+                        detail: format!(
+                            "\"{}\" (L{},C{}) 可能被滑星 \"{}\" (L{},C{}) {}蹭到 ({:+.0} ms)",
+                            target.raw,
+                            target.span.line,
+                            target.span.col,
+                            slide.raw,
+                            slide.span.line,
+                            slide.span.col,
+                            source,
+                            delta_ms
+                        ),
+                    });
                 }
             }
         }
+    }
+}
+
+fn press_duration(n: &Note) -> f64 {
+    match n.kind {
+        NoteKind::Hold if n.hold_sec > 3.0 / JUDGE_TPS + EPS => n.hold_sec,
+        NoteKind::TouchHold => n.hold_sec,
+        _ => 0.0,
     }
 }
 
@@ -341,10 +427,7 @@ fn build_pad_timelines(
 
     for (note_idx, &n) in notes.iter().enumerate() {
         if let Some(pad) = head_endpoint(n).and_then(endpoint_pad) {
-            let hold = match n.kind {
-                NoteKind::Hold | NoteKind::TouchHold => n.hold_sec.max(rel),
-                _ => 0.0,
-            };
+            let hold = press_duration(n);
             timelines[pad.dense_index()].push(PadWindow {
                 pad,
                 start_sec: n.time_sec,
@@ -601,98 +684,199 @@ fn earliest_other_hit(
     None
 }
 
-/// 动态多押无理检测：在每个音符时刻统计同时活跃且无法单手合并的独立手部位置数，超过 2 只手即报错。
+#[derive(Clone, Copy)]
+enum Hand<'a> {
+    Press(SlideEndpoint),
+    Trace(&'a SlideTrack, &'a SampledPath),
+}
+
+struct Action<'a> {
+    note: &'a Note,
+    start: f64,
+    end: f64,
+    hand: Hand<'a>,
+}
+
+/// 多押只统计外键和滑轨；Touch / TouchHold 仍参与触控区判定。
 fn run_multi_touch_check(
     notes: &[&Note],
     slide_paths: &[(usize, usize, Vec<SampledPath>)],
     cfg: &MuriConfig,
     out: &mut Vec<MuriDiagnostic>,
 ) {
-    let cluster_dist = cfg.hand_cluster_max_norm();
-    let mut sampled_times: Vec<f64> = Vec::with_capacity(notes.len());
-    for &n in notes {
-        if sampled_times
-            .last()
-            .is_none_or(|&prev| (n.time_sec - prev).abs() > 0.005)
-        {
-            sampled_times.push(n.time_sec);
+    let mut starts: HashMap<SlideEndpoint, Vec<f64>> = HashMap::new();
+    for &(i, j, _) in slide_paths {
+        let track = &notes[i].slides[j];
+        if let Some(seg) = track.segments.first() {
+            starts
+                .entry(seg.start)
+                .or_default()
+                .push(track.start_time(notes[i].time_sec));
         }
     }
+    for times in starts.values_mut() {
+        times.sort_by(f64::total_cmp);
+    }
+    let starts_at = |ep: SlideEndpoint, t: f64| {
+        starts.get(&ep).is_some_and(|times| {
+            let i = times.partition_point(|&s| s <= t - 1.0 / JUDGE_TPS);
+            times.get(i).is_some_and(|&s| s < t + 1.0 / JUDGE_TPS)
+        })
+    };
 
-    // 记录每个时间点的并发动作位置
-    for &t in &sampled_times {
-        let mut actions: Vec<(Vec2, &Note)> = Vec::new();
-
-        for &n in notes {
-            let active = match n.kind {
-                NoteKind::Hold | NoteKind::TouchHold => {
-                    // Hold 释放前 33ms 允许提前松手
-                    let hold_active_end = n.time_sec + (n.hold_sec - 0.033).max(0.0);
-                    t >= n.time_sec - 0.015 && t <= hold_active_end + 0.005
-                }
-                _ => (n.time_sec - t).abs() <= 0.018,
-            };
-            if active && let Some(ep) = head_endpoint(n) {
-                actions.push((endpoint_pos(ep), n));
-            }
+    let mut actions = Vec::with_capacity(notes.len() + slide_paths.len());
+    for &note in notes {
+        let Some(ep @ (SlideEndpoint::Button(_) | SlideEndpoint::DButton(_))) = head_endpoint(note)
+        else {
+            continue;
+        };
+        let start = note.time_sec;
+        let hold = press_duration(note);
+        // 同键的点按、头星和一帧以内的短 Hold 可复用滑轨启动动作。
+        if hold == 0.0 && starts_at(ep, start) {
+            continue;
         }
-
-        // 加入此时正在滑动中的 Slide 手部当前位置
-        for &(note_idx, tr_idx, ref paths) in slide_paths {
-            let n = notes[note_idx];
-            let tr = &n.slides[tr_idx];
-            let ts = tr.start_time(n.time_sec);
-            let te = tr.end_time(n.time_sec);
-            if t > ts + 0.02 && t < te - 0.02 && tr.duration_sec > 0.05 {
-                let frac = ((t - ts) / tr.duration_sec).clamp(0.0, 1.0);
-                let (pos, _) = paths[0].sample(frac);
-                actions.push((pos, n));
-            }
+        let tail = start + hold;
+        let end = if hold > 0.0 && starts_at(ep, tail) {
+            tail
+        } else {
+            tail + cfg.release_delay_sec
+        };
+        actions.push(Action {
+            note,
+            start,
+            end,
+            hand: Hand::Press(ep),
+        });
+    }
+    for &(i, j, ref paths) in slide_paths {
+        let note = notes[i];
+        let track = &note.slides[j];
+        let start = track.start_time(note.time_sec);
+        let tail = track.end_time(note.time_sec);
+        let connected = track.end_endpoint().is_some_and(|ep| starts_at(ep, tail));
+        let end = if connected || track.is_wifi() {
+            tail
+        } else {
+            tail + cfg.release_delay_sec
+        };
+        // Wifi 用左右两条轨迹计算手数，中线只参与判定。
+        let paths = match paths.as_slice() {
+            [_, sides @ ..] if track.is_wifi() && paths.len() == 3 => sides,
+            paths => paths,
+        };
+        for path in paths {
+            actions.push(Action {
+                note,
+                start,
+                end,
+                hand: Hand::Trace(track, path),
+            });
         }
+    }
+    actions.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.note.id.cmp(&b.note.id)));
 
-        if actions.len() <= 2 {
+    // 占用区间左闭右开。只有并发滑轨可能在两个动作边界之间分开或合并。
+    let tick = |t: f64| ((t - EPS) * JUDGE_TPS).ceil() as i64;
+    let mut active: Vec<usize> = Vec::new();
+    let mut conflicts = BTreeMap::new();
+    let mut next = 0;
+    let mut now = actions.first().map_or(0, |a| tick(a.start));
+    while next < actions.len() || !active.is_empty() {
+        while next < actions.len() && tick(actions[next].start) <= now {
+            active.push(next);
+            next += 1;
+        }
+        active.retain(|&i| tick(actions[i].end) > now);
+        let mut boundary = actions.get(next).map_or(i64::MAX, |a| tick(a.start));
+        for &i in &active {
+            boundary = boundary.min(tick(actions[i].end));
+        }
+        if active.len() < 3 {
+            now = boundary;
             continue;
         }
 
-        // 贪心连通聚类：距离 <= hand_cluster_max_norm 的相邻触控可视为单手兼顾
-        let mut clusters: Vec<Vec<usize>> = Vec::new();
-        for (i, &(pos, _)) in actions.iter().enumerate() {
-            let mut placed = false;
-            for cl in &mut clusters {
-                let fits = cl.iter().all(|&j| actions[j].0.dist(pos) <= cluster_dist);
-                if fits {
-                    cl.push(i);
-                    placed = true;
-                    break;
+        let t = now as f64 / JUDGE_TPS;
+        let mut presses = HashSet::new();
+        let mut traces: Vec<(usize, bool, Vec2, Vec2)> = Vec::new();
+        let mut trace_count = 0;
+        let mut sources = Vec::new();
+        let mut shared = Vec::new();
+        for &i in &active {
+            let a = &actions[i];
+            match a.hand {
+                Hand::Press(ep) => {
+                    if !presses.insert(ep) {
+                        continue;
+                    }
+                }
+                Hand::Trace(track, path) => {
+                    let (pos, dir) = path.sample((t - a.start) / track.duration_sec.max(1e-9));
+                    trace_count += 1;
+                    if let Some(&(j, _, _, _)) = traces.iter().find(|&&(_, wifi, p, d)| {
+                        wifi == track.is_wifi()
+                            && p.dist(pos) < MuriConfig::px_to_norm(20.0)
+                            && d.dot(dir) > 3.0_f64.to_radians().cos()
+                    }) {
+                        let other = &actions[j];
+                        if !track.is_wifi()
+                            && a.note.id == other.note.id
+                            && (a.start - other.start).abs() < EPS
+                        {
+                            shared.push(i);
+                        }
+                        continue;
+                    }
+                    traces.push((i, track.is_wifi(), pos, dir));
                 }
             }
-            if !placed {
-                clusters.push(vec![i]);
-            }
+            sources.push(i);
         }
 
-        if clusters.len() > 2 {
-            let lead = actions[0].1;
-            let involved: Vec<String> = actions
-                .iter()
-                .map(|(_, n)| format!("\"{}\"(L{},C{})", n.raw, n.span.line, n.span.col))
-                .collect();
-            out.push(MuriDiagnostic {
-                kind: MuriKind::MultiTouch,
-                level: MuriAlertLevel::Muri,
-                time_sec: t,
-                note_id: lead.id,
-                cause_note_id: None,
-                span: lead.span,
-                delta_ms: None,
-                pad: head_endpoint(lead).and_then(endpoint_pad),
-                title: format!("多押无理（需 {} 只手）", clusters.len()),
-                detail: format!(
-                    "该时刻可能形成 {} 押：{}",
-                    clusters.len(),
-                    involved.join(" ")
-                ),
-            });
+        now = if trace_count >= 2 { now + 1 } else { boundary };
+        let count = sources.len();
+        let level = if count > 2 {
+            MuriAlertLevel::Muri
+        } else if count == 2 && !presses.is_empty() && !shared.is_empty() {
+            sources.extend(shared);
+            sources.sort_unstable();
+            MuriAlertLevel::Warning
+        } else {
+            continue;
+        };
+        // 同一组动作只报告一次，分岔后确实需要三只手时升级为无理。
+        if level == MuriAlertLevel::Muri {
+            conflicts.insert(sources, level);
+        } else {
+            conflicts.entry(sources).or_insert(level);
         }
+    }
+
+    for (sources, level) in conflicts {
+        let lead = &actions[sources[0]];
+        let mut seen = HashSet::new();
+        let involved: Vec<_> = sources
+            .iter()
+            .map(|&i| actions[i].note)
+            .filter(|n| seen.insert(n.id))
+            .map(|n| format!("\"{}\"(L{},C{})", n.raw, n.span.line, n.span.col))
+            .collect();
+        out.push(MuriDiagnostic {
+            kind: MuriKind::MultiTouch,
+            level,
+            time_sec: lead.start,
+            note_id: lead.note.id,
+            cause_note_id: None,
+            span: lead.note.span,
+            delta_ms: None,
+            pad: head_endpoint(lead.note).and_then(endpoint_pad),
+            title: format!("多押无理（需 {} 只手）", sources.len()),
+            detail: format!(
+                "该时刻可能形成 {} 押：{}",
+                sources.len(),
+                involved.join(" ")
+            ),
+        });
     }
 }

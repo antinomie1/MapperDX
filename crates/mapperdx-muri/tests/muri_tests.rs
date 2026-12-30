@@ -7,7 +7,10 @@ fn detects_overlap_muri() {
     let parsed = parse_chart(src, ParseOptions::default());
     let report = analyze_muri(&parsed.chart, &MuriConfig::default());
     assert!(
-        report.diagnostics.iter().any(|d| d.kind == MuriKind::Overlap),
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == MuriKind::Overlap),
         "应检测到同键 Hold 期间的叠键无理: {:?}",
         report.diagnostics
     );
@@ -95,7 +98,13 @@ fn clean_chart_has_no_muri() {
 fn simultaneous_tap_can_start_a_slide() {
     let src = "(150){16}4-8[8:1],8,,2,4,,3,,{12}8-2[8:1],7,7,68,,,\nE\n";
     for enable_alpha in [false, true] {
-        let parsed = parse_chart(src, ParseOptions { enable_alpha, ..Default::default() });
+        let parsed = parse_chart(
+            src,
+            ParseOptions {
+                enable_alpha,
+                ..Default::default()
+            },
+        );
         assert!(parsed.diagnostics.is_empty());
         let report = analyze_muri(&parsed.chart, &MuriConfig::default());
         assert_eq!(report.summary.slide_head_tap, 0);
@@ -216,4 +225,77 @@ fn alpha_d_button_wifi_samples_d_endpoints() {
         "4dw8d 应按 D 区终点轨迹检出内屏无理: {:?}",
         inner.diagnostics
     );
+}
+
+fn analyze(body: &str) -> mapperdx_muri::MuriReport {
+    let parsed = parse_chart(
+        &format!("(120){{4}}{body},,,,\nE\n"),
+        ParseOptions::default(),
+    );
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "{body}: {:?}",
+        parsed.diagnostics
+    );
+    analyze_muri(&parsed.chart, &MuriConfig::default())
+}
+
+#[test]
+fn touch_groups_keep_pad_windows_without_extra_hands() {
+    let report = analyze("C/B3/B7,1/A7f/E7/B7,1/2/Ch[4:1],E8f/B8/A8/D8/A7/B7/E4f/B3/A4/B4/D4/A3");
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    assert_eq!(report.pad_windows.len(), 22);
+    assert_eq!(analyze("1/4/7/C").summary.multi_touch, 1);
+    assert_eq!(analyze("1/A1").summary.overlap, 1);
+    assert_eq!(analyze("1/1/1/2").summary.total, 1);
+}
+
+#[test]
+fn multi_touch_follows_press_and_trace_intervals() {
+    for body in ["1-5[4:1],1/2", "1-5[4:1],1h[128:1]/2", "1w5[4:1],1"] {
+        assert_eq!(analyze(body).summary.multi_touch, 0, "{body}");
+    }
+    for body in [
+        "1h[4:1],2/3",
+        "1-5[4:1],1h[4:1]/2",
+        "1-5[4:1],2/3",
+        "1-5[4:1],,2/3",
+        "1w5[4:1],2",
+        "1-5[4:1]*-4[4:1],2",
+    ] {
+        assert_eq!(analyze(body).summary.multi_touch, 1, "{body}");
+    }
+    // 三条轨道同时启动，即使启动拍没有新的音符，也应单独报告。
+    let report = analyze("1-5[4:1]/3-7[4:1]/5-1[4:1]");
+    assert_eq!(report.summary.multi_touch, 2);
+    assert_eq!(report.diagnostics[1].time_sec, 0.5);
+    assert_eq!(analyze("1-5[4:1]*-5[4:1],2").summary.warning_count, 1);
+}
+
+#[test]
+fn slide_collisions_use_pad_entry_and_protection() {
+    for body in ["1>5[4:1],{16},2", "3<7[4:1],{16},4"] {
+        let report = analyze(body);
+        assert_eq!(report.summary.tap_on_slide, 1, "{body}");
+        assert!((report.diagnostics[0].delta_ms.unwrap() + 37.6).abs() < 0.1);
+    }
+    assert_eq!(analyze("1-5[4:1],{16},,,,,5").summary.total, 0);
+    assert_eq!(analyze("1-5[4:1],,5x").summary.warning_count, 1);
+    let slow = analyze("1-5[1:1],,,,,5");
+    assert_eq!((slow.summary.overlap, slow.summary.tap_on_slide), (1, 0));
+}
+
+#[test]
+fn slide_start_warning_depends_on_tap_delay_and_protection() {
+    for (body, warnings) in [
+        ("1-5[4:1],{64},1", 1),
+        ("1-5[4:1],{64}1,1", 0),
+        ("1-5[4:1],{16},1", 0),
+        ("1-5[4:1],{16},1x", 1),
+        ("1-5[4:1],{32},,,1", 1),
+    ] {
+        let report = analyze(body);
+        assert_eq!(report.summary.slide_head_tap, 1, "{body}");
+        assert_eq!(report.summary.warning_count, warnings, "{body}");
+    }
 }

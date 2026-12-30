@@ -50,7 +50,6 @@ export interface MuriConfig {
   slide_head_tap_ms: number;
   overlap_threshold_ms: number;
   hand_radius_px: number;
-  hand_cluster_max_px: number;
   hand_radius_wifi_px: number;
   release_delay_sec: number;
   slide_leading_sec: number;

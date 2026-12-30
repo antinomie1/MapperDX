@@ -1320,9 +1320,6 @@ impl WebEditorState {
                 let log = self.push_log("info", "SAVE", "已导出 maidata.txt");
                 json!({ "dirty": false, "log": log })
             }
-            "library.scan" => {
-                json!({ "dir": Value::Null, "items": [] })
-            }
             _ => json!({ "ok": false, "error": format!("Web 端暂不支持此本地命令: {method}") }),
         }
     }

@@ -439,35 +439,12 @@ fn bake_track(tr: &SlideTrack, fallback_lane: u8) -> BakedTrack {
         return BakedTrack::Wifi(bake_wifi_ex(start, start_d, end_d));
     }
 
-    let mut segments = Vec::with_capacity(tr.segments.len());
-    let mut total_arrows = 0usize;
-    let mut seg_weights = Vec::with_capacity(tr.segments.len());
-    let has_per_seg_timing = tr.segments.iter().all(|s| s.duration_sec.is_some());
-    for seg in &tr.segments {
-        let b = bake_slide_segment(seg);
-        let weight = if has_per_seg_timing {
-            seg.duration_sec.unwrap_or(0.01).max(1e-4)
-        } else {
-            let mut slen = 0.0_f64;
-            for i in 1..b.samples.len() {
-                slen += (b.samples[i].x - b.samples[i - 1].x)
-                    .hypot(b.samples[i].y - b.samples[i - 1].y) as f64;
-            }
-            slen.max(1.0)
-        };
-        seg_weights.push(weight);
-        total_arrows += b.total_arrows;
-        segments.push(b);
-    }
-
-    let sum_w: f64 = seg_weights.iter().sum::<f64>().max(1e-6);
-    let mut seg_fracs = Vec::with_capacity(segments.len());
-    let mut acc = 0.0_f64;
-    for w in &seg_weights {
-        let f = *w / sum_w;
-        seg_fracs.push((acc, f));
-        acc += f;
-    }
+    let segments: Vec<_> = tr.segments.iter().map(bake_slide_segment).collect();
+    let total_arrows: usize = segments.iter().map(|seg| seg.total_arrows).sum();
+    let seg_fracs = mapperdx_simai::slide_geom::segment_fractions(
+        tr,
+        segments.iter().map(|seg| seg.samples.as_slice()),
+    );
 
     let (end_lane, end_judge_kind) = segments
         .last()

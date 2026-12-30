@@ -56,7 +56,7 @@ import {
 
 const NAV_ITEMS: { id: SidebarSection; icon: IconName; labelKey: string }[] = [
   { id: "project", icon: "folder", labelKey: "nav.project" },
-  { id: "library", icon: "library", labelKey: "nav.library" },
+  ...(isWeb ? [] : [{ id: "library", icon: "library", labelKey: "nav.library" } as const]),
   { id: "diagnostics", icon: "alert", labelKey: "nav.diagnostics" },
   { id: "tools", icon: "wrench", labelKey: "nav.tools" },
   { id: "media", icon: "film", labelKey: "nav.media" },
@@ -860,7 +860,7 @@ export function SidebarPanel() {
           <If when={sidebarSection() === "project"}>
             <ProjectSection />
           </If>
-          <If when={sidebarSection() === "library"}>
+          <If when={!isWeb && sidebarSection() === "library"}>
             <LibrarySection />
           </If>
           <If when={sidebarSection() === "diagnostics"}>

@@ -331,7 +331,7 @@ fn directed_angle_delta(from: f64, to: f64, cw: bool) -> f64 {
 /// 判断 `<` / `>` 在 maimai 规则下的真实旋转方向。
 /// 标准规则：起点在 1,2,7,8（上半圆）时 `<` 为逆时针，`>` 为顺时针；
 /// 起点在 3,4,5,6（下半圆）时 `<` 为顺时针，`>` 为逆时针。
-fn arc_is_cw(start: SlideEndpoint, is_right: bool) -> bool {
+pub(crate) fn arc_is_cw(start: SlideEndpoint, is_right: bool) -> bool {
     let lane = match start {
         SlideEndpoint::Button(b) | SlideEndpoint::DButton(b) => wrap_lane(b as i32),
         SlideEndpoint::Touch(p) => {
